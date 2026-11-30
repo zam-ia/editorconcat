@@ -22,6 +22,7 @@ mod feed;
 mod ffi;
 pub mod hardware;
 pub mod peaks;
+pub mod performance;
 pub mod pool;
 pub mod prefetch;
 pub mod probe;

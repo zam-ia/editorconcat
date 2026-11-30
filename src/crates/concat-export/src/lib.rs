@@ -1796,7 +1796,8 @@ fn render_picture(
                         .scaled_to(decode_width, decode_height)
                         .at_rate(decode_rate)
                         .in_range(ranges.get(&layer.clip).copied())
-                        .deep(!cutouts.contains_key(&layer.clip));
+                        .deep(!cutouts.contains_key(&layer.clip))
+                        .threaded(concat_media::performance::Profile::current().export_threads());
 
                     // A still is a one-frame stream. Without looping it would
                     // contribute a single frame and then disappear.
