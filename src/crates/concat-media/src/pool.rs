@@ -54,7 +54,6 @@ use crate::probe;
 /// sixty decodes - comparable to a seek, and exact.
 const ROLL_FORWARD_FRAMES: i64 = 60;
 
-
 /// What one frame request asks for; see [`ReaderPool::frame`].
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct FrameRequest {
@@ -240,9 +239,10 @@ impl<K: Hash + Eq + Clone> FrameCache<K> {
 
     fn insert(&mut self, key: K, frame: Arc<Frame>) {
         let bytes = frame.pixels().len();
+        let allowed = crate::performance::memory_pressure().cache_bytes(self.budget);
         // A frame larger than the whole budget would evict everything and
         // still not fit; hold it once without caching it.
-        if bytes > self.budget {
+        if bytes > allowed {
             return;
         }
         self.tick += 1;
@@ -250,7 +250,7 @@ impl<K: Hash + Eq + Clone> FrameCache<K> {
             self.held -= previous.pixels().len();
         }
         self.held += bytes;
-        self.shrink_to(self.budget);
+        self.shrink_to(allowed);
     }
 
     /// Lets the least recently used frames go until at most `keep` bytes
@@ -608,7 +608,10 @@ impl ReaderPool {
     pub fn sized_for(total_memory: Option<u64>) -> Self {
         {
             let profile = crate::performance::Profile::current();
-            Self::new(profile.cache_bytes(Self::frame_budget(total_memory)), profile.readers(8))
+            Self::new(
+                profile.cache_bytes(Self::frame_budget(total_memory)),
+                profile.readers(8),
+            )
         }
     }
 

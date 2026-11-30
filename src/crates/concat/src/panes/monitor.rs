@@ -289,8 +289,8 @@ impl MonitorPane {
                     } else {
                         2
                     };
-                    let ahead = concat_media::performance::Profile::current()
-                        .prefetch(ahead, spec.moving);
+                    let ahead =
+                        concat_media::performance::Profile::current().prefetch(ahead, spec.moving);
                     if ahead > 0 {
                         spawn_detached(move || monitor.prefetch(clips, &settings, spec, ahead));
                     }

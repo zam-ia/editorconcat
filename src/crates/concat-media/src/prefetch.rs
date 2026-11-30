@@ -197,7 +197,7 @@ pub struct Prefetcher {
 impl Prefetcher {
     /// A prefetcher over `pool` with `workers` threads, one at least.
     pub fn new(pool: Arc<ReaderPool>, workers: usize) -> Self {
-        let workers = workers.max(1);
+        let workers = crate::performance::Profile::current().prefetch_workers(workers);
         let lane = Arc::new(Lane {
             queue: Mutex::new(Queue {
                 lanes: Default::default(),
@@ -242,7 +242,9 @@ impl Prefetcher {
     /// walk from a keyframe, so this is roughly the share of the machine
     /// decoding may take while the window and the mix keep the rest.
     pub fn default_workers() -> usize {
-        std::thread::available_parallelism().map_or(2, |threads| (threads.get() / 4).clamp(2, 4))
+        let requested = std::thread::available_parallelism()
+            .map_or(2, |threads| (threads.get() / 4).clamp(2, 4));
+        crate::performance::Profile::current().prefetch_workers(requested)
     }
 
     /// The pool the frames land in.
@@ -264,6 +266,10 @@ impl Prefetcher {
     /// skipped. `frame_seconds` is how long one output frame lasts, the
     /// slack in "behind".
     pub fn advance(&self, cursor: Cursor, frame_seconds: f64, ahead: Vec<Moment>) {
+        if crate::performance::memory_pressure() == crate::performance::MemoryPressure::Critical {
+            self.cancel_ahead();
+            return;
+        }
         let frame_seconds = frame_seconds.max(0.0);
         let index = move |time: f64| {
             if frame_seconds > 0.0 {
@@ -298,7 +304,13 @@ impl Prefetcher {
             queue.lanes[Priority::Playback as usize].clear();
             queued.clear();
         }
-        for moment in ahead {
+        let dynamic_limit =
+            if crate::performance::memory_pressure() == crate::performance::MemoryPressure::Low {
+                2
+            } else {
+                usize::MAX
+            };
+        for moment in ahead.into_iter().take(dynamic_limit) {
             let at = index(moment.time);
             if queued.contains(&at) || held.contains(&at) {
                 continue;
@@ -329,6 +341,23 @@ impl Prefetcher {
         drop(queued);
         drop(queue);
         self.lane.ready.notify_all();
+    }
+
+    /// Cancels queued playback decode-ahead and releases its pinned frames.
+    ///
+    /// A running decoder finishes safely, but its generation is stale and it
+    /// cannot pin its result. User-requested artwork and proxy jobs are not
+    /// discarded, because their completion callbacks still need to run.
+    pub fn cancel_ahead(&self) -> usize {
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        let mut queue = lock(&self.lane.queue);
+        let cancelled = queue.lanes[Priority::Playback as usize].len();
+        queue.lanes[Priority::Playback as usize].clear();
+        lock(&self.shared.queued).clear();
+        lock(&self.shared.pinned).clear();
+        drop(queue);
+        self.lane.done.notify_all();
+        cancelled
     }
 
     /// Queues `job` at `priority`; it runs on a worker when its turn comes.
@@ -482,6 +511,48 @@ mod tests {
             (0, 0, 0),
             "the counters came back down"
         );
+    }
+
+    #[test]
+    fn decode_ahead_can_be_cancelled_without_dropping_other_work() {
+        let pool = Arc::new(ReaderPool::new(1024, 1));
+        let prefetcher = Prefetcher::new(pool, 1);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started, running) = std::sync::mpsc::channel();
+        {
+            let gate = Arc::clone(&gate);
+            prefetcher.submit(Priority::Filmstrip, move || {
+                started.send(()).expect("test is listening");
+                let (open, bell) = &*gate;
+                let mut open = lock(open);
+                while !*open {
+                    open = bell
+                        .wait(open)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            });
+        }
+        running.recv().expect("filmstrip worker started");
+        prefetcher.advance(
+            Cursor {
+                time: 0.0,
+                direction: Direction::Forward,
+                rate: 1.0,
+            },
+            1.0 / 30.0,
+            vec![Moment {
+                time: 1.0,
+                frames: Vec::new(),
+            }],
+        );
+        assert_eq!(prefetcher.pending(Priority::Playback), 1);
+        assert_eq!(prefetcher.cancel_ahead(), 1);
+        assert_eq!(prefetcher.pending(Priority::Playback), 0);
+        assert_eq!(prefetcher.pending(Priority::Filmstrip), 0);
+        let (open, bell) = &*gate;
+        *lock(open) = true;
+        bell.notify_all();
+        prefetcher.drain();
     }
 
     /// Jobs run most urgent first, and a background job never takes the

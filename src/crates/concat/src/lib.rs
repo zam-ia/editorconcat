@@ -2450,10 +2450,31 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
         slint::TimerMode::Repeated,
         std::time::Duration::from_secs(5),
         move || {
-            let pool = concat_host::scheduler().pool();
-            let closed = pool.close_idle(std::time::Duration::from_secs(10));
+            let scheduler = concat_host::scheduler();
+            let pool = scheduler.pool();
+            let pressure = concat_media::performance::refresh_memory_pressure()
+                .map_or(concat_media::performance::MemoryPressure::Normal, |(_, level)| level);
+            let closed = pool.close_idle(pressure.reader_idle());
             if closed > 0 {
                 log::debug!("memory: closed {closed} idle decoder(s)");
+            }
+            if pressure != concat_media::performance::MemoryPressure::Normal {
+                let keep = pressure.cache_bytes(IDLE_FRAMES);
+                pool.trim(keep);
+                let cancelled = if pressure
+                    == concat_media::performance::MemoryPressure::Critical
+                {
+                    scheduler.cancel_ahead()
+                } else {
+                    0
+                };
+                Shell::with(|shell, _| shell.studio.borrow().host.monitor.shrink());
+                concat_host::memory::release_freed();
+                log::warn!(
+                    "memory: pressure {pressure:?}, kept {keep} cache bytes, cancelled {cancelled} prefetch job(s)"
+                );
+                quiet.set((pool.asked(), true));
+                return;
             }
             let asked = pool.asked();
             let (seen, trimmed) = quiet.get();

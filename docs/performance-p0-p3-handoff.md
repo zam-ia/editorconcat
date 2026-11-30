@@ -2,6 +2,9 @@
 
 Base: 22318fa18cdc9b59edbbbe6475e330dd0628b847 (P1.4.2). Target: Lenovo V15 G3 IAP, i3-1215U, 16 GB RAM, Intel UHD, Windows 11. User reports system freezes at launch and export. Available RAM in screenshot was 4.73 GB; not an observation during a freeze.
 
+Measured follow-up and the P1 memory-pressure implementation are recorded in
+`docs/performance-p0-findings.md`.
+
 ## Status and isolation
 
 This is an uncompiled candidate, not a release. Existing behaviour remains default. No Windows install, no cloud provisioning, no client uploads. Compare with the branch Codex is currently working on before cherry-picking. Never overwrite a running branch or force-push. Keep an executable backup. Do not merge until tests and the real Lenovo pass.
