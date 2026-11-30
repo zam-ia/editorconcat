@@ -54,8 +54,6 @@ use crate::probe;
 /// sixty decodes - comparable to a seek, and exact.
 const ROLL_FORWARD_FRAMES: i64 = 60;
 
-/// The threads a pool reader's codec decodes on; see `Reader::open`.
-const READER_THREADS: u16 = 8;
 
 /// What one frame request asks for; see [`ReaderPool::frame`].
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -382,7 +380,7 @@ impl Reader {
             .scaled_to(width, height)
             .in_range(range)
             .deep(deep)
-            .threaded(READER_THREADS);
+            .threaded(crate::performance::Profile::current().reader_threads());
         if still {
             // One frame, served for every time, and never sought: a seek
             // on a single-image JPEG leaves FFmpeg's image demuxer with
@@ -584,7 +582,10 @@ impl ReaderPool {
 
     /// 512 MB of frames, eight warm readers - enough for a busy timeline.
     pub fn with_defaults() -> Self {
-        Self::new(512 * 1024 * 1024, 8)
+        {
+            let profile = crate::performance::Profile::current();
+            Self::new(profile.cache_bytes(512 * 1024 * 1024), profile.readers(8))
+        }
     }
 
     /// The frame cache a machine with `total_memory` bytes of RAM gets: a
@@ -605,7 +606,10 @@ impl ReaderPool {
     /// [`ReaderPool::frame_budget`]. Eight warm readers at most, and those
     /// not asked for in a while are closed by [`ReaderPool::close_idle`].
     pub fn sized_for(total_memory: Option<u64>) -> Self {
-        Self::new(Self::frame_budget(total_memory), 8)
+        {
+            let profile = crate::performance::Profile::current();
+            Self::new(profile.cache_bytes(Self::frame_budget(total_memory)), profile.readers(8))
+        }
     }
 
     /// How many frames have been asked of the pool so far: unchanged
