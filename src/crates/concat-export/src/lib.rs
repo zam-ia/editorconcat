@@ -29,6 +29,8 @@ use resolve::{
 };
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1172,6 +1174,23 @@ pub fn render_on(
             directory.display()
         ));
     }
+
+    // A deliberately opt-in P2 fast path. It is narrower than “one clip”:
+    // the entire source must be the entire timeline and every operation that
+    // could change a pixel or sample must be neutral. The original bitstream
+    // (and therefore its original quality and bitrate) is preserved. The UI
+    // does not enable this yet; benchmarks and the future smart-render planner
+    // opt in with CONCAT_DIRECT_COPY=1 while the parity matrix is completed.
+    if direct_copy_enabled() {
+        if let Some(source) = direct_copy_source(request, rate)? {
+            let copied = direct_copy_file(&source, &output, total_frames, &mut reporter)?;
+            log::info!(
+                "export-profile: direct_copy=true end_to_end_ms={:.3}",
+                export_started.elapsed().as_secs_f64() * 1000.0
+            );
+            return Ok(copied);
+        }
+    }
     let silent = directory.join(format!(".{stem}.concat-video.mp4"));
     let mixed = directory.join(format!(".{stem}.concat-audio.m4a"));
     let muxed = directory.join(format!(".{stem}.concat-muxed.mp4"));
@@ -1235,6 +1254,181 @@ pub fn render_on(
     let _ = std::fs::remove_file(&muxed);
 
     result.map(|()| output.to_string_lossy().into_owned())
+}
+
+fn direct_copy_enabled() -> bool {
+    std::env::var("CONCAT_DIRECT_COPY").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Returns the one source that can be copied byte for byte, or `None` when
+/// the request needs the normal renderer. An error means the only candidate
+/// could not be inspected; falling back would hide a broken input.
+fn direct_copy_source(request: &ExportRequest, rate: FrameRate) -> Result<Option<PathBuf>, String> {
+    if !direct_copy_static_eligible(request) {
+        return Ok(None);
+    }
+    let clip = &request.clips[0];
+    let source = PathBuf::from(&clip.path);
+    if same_file_target(&source, Path::new(&request.output)) {
+        return Ok(None);
+    }
+    let info = concat_media::probe(&source).map_err(|error| error.to_string())?;
+    let video = info.require_video().map_err(|error| error.to_string())?;
+    let duration = info.duration.map(|value| value.as_f64());
+    let one_frame = 1.0 / rate.fps().as_f64();
+    let same_duration =
+        duration.is_some_and(|seconds| (seconds - clip.duration).abs() <= one_frame);
+    let source_range = video
+        .color_range
+        .unwrap_or(concat_media::ColorRange::Limited);
+    let source_is_h264 = video.codec.eq_ignore_ascii_case("h264");
+    let compatible = source_is_h264
+        && video.width == request.width
+        && video.height == request.height
+        && video.frame_rate == rate
+        && video.signal == Signal::Sdr
+        && source_range == request.color_range
+        && info.audio_streams.len() <= 1
+        && same_duration;
+    Ok(compatible.then_some(source))
+}
+
+fn same_file_target(source: &Path, output: &Path) -> bool {
+    let Ok(source) = source.canonicalize() else {
+        return false;
+    };
+    if let Ok(output) = output.canonicalize() {
+        return source == output;
+    }
+    let Some(name) = output.file_name() else {
+        return false;
+    };
+    output
+        .parent()
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .is_ok_and(|parent| source == parent.join(name))
+}
+
+fn direct_copy_static_eligible(request: &ExportRequest) -> bool {
+    if request.clips.len() != 1
+        || request.codec != VideoCodec::H264
+        || request.ten_bit
+        || request.hdr
+        || !request.color_space.is_sdr()
+        || request.effect_time_offset != 0.0
+    {
+        return false;
+    }
+    let clip = &request.clips[0];
+    let source = Path::new(&clip.path);
+    let output = Path::new(&request.output);
+    let mp4 = |path: &Path| {
+        path.extension()
+            .and_then(|part| part.to_str())
+            .is_some_and(|part| part.eq_ignore_ascii_case("mp4"))
+    };
+    clip.kind == ClipKind::Video
+        && !clip.hidden
+        && !clip.muted
+        && clip.start == 0.0
+        && clip.source_start == 0.0
+        && clip.audio_stream.is_none()
+        && clip.color_range.is_none()
+        && clip.volume == 1.0
+        && clip.fade_in == 0.0
+        && clip.fade_out == 0.0
+        && clip.filter_chain.is_empty()
+        && clip.speed == 1.0
+        && clip.speed_curve.is_empty()
+        && clip.animation.is_empty()
+        && !clip.flip_h
+        && !clip.flip_v
+        && (clip.blend.is_empty() || clip.blend == "normal")
+        && clip.crop.is_none()
+        && clip.effects.is_empty()
+        && clip.scale == 1.0
+        && clip.offset_x == 0.0
+        && clip.offset_y == 0.0
+        && clip.rotation == 0.0
+        && clip.stretch_x == 1.0
+        && clip.stretch_y == 1.0
+        && clip.opacity == 1.0
+        && clip.transition.is_none()
+        && clip.video_fade_in == 0.0
+        && !clip.hold
+        && clip.cutout.is_none()
+        && clip.mask.is_none()
+        && clip.stabilize.is_none()
+        && !clip.highlighted
+        && clip.backdrop.is_none()
+        && source != output
+        && mp4(source)
+        && mp4(output)
+}
+
+fn direct_copy_file(
+    source: &Path,
+    output: &Path,
+    total_frames: i64,
+    reporter: &mut Reporter<'_>,
+) -> Result<String, String> {
+    let stem = output
+        .file_stem()
+        .map_or_else(|| "concat".into(), |value| value.to_string_lossy());
+    let temp = output
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(format!(".{stem}.concat-direct.mp4"));
+    let result = (|| {
+        let input = File::open(source)
+            .map_err(|error| format!("could not open {}: {error}", source.display()))?;
+        let bytes = input
+            .metadata()
+            .map_err(|error| format!("could not inspect {}: {error}", source.display()))?
+            .len()
+            .max(1);
+        let output_file = File::create(&temp)
+            .map_err(|error| format!("could not create {}: {error}", temp.display()))?;
+        let mut reader = BufReader::with_capacity(1024 * 1024, input);
+        let mut writer = BufWriter::with_capacity(1024 * 1024, output_file);
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        let mut copied = 0_u64;
+        loop {
+            reporter.cancelled()?;
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|error| format!("could not read {}: {error}", source.display()))?;
+            if read == 0 {
+                break;
+            }
+            writer
+                .write_all(&buffer[..read])
+                .map_err(|error| format!("could not write {}: {error}", temp.display()))?;
+            copied += read as u64;
+            let frame = ((copied as f64 / bytes as f64) * total_frames as f64).round() as i64;
+            reporter.emit(frame.min(total_frames), total_frames, "direct copy");
+        }
+        writer
+            .flush()
+            .map_err(|error| format!("could not write {}: {error}", temp.display()))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|error| format!("could not sync {}: {error}", temp.display()))?;
+        std::fs::rename(&temp, output)
+            .map_err(|error| format!("could not write {}: {error}", output.display()))?;
+        Ok(output.to_string_lossy().into_owned())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 /// The clip's gain track, or an empty one when its gain is the single number
@@ -2703,6 +2897,79 @@ mod tests {
             kind: kind.to_owned(),
             duration,
         })
+    }
+
+    fn direct_copy_request() -> ExportRequest {
+        ExportRequest {
+            output: "out.mp4".to_owned(),
+            width: 1920,
+            height: 1080,
+            rate_num: 30,
+            rate_den: 1,
+            crf: 20,
+            preset: "veryfast".to_owned(),
+            codec: VideoCodec::H264,
+            ten_bit: false,
+            rate_mode: RateMode::Average,
+            bitrate_kbps: 12_000,
+            color_range: concat_media::ColorRange::Limited,
+            color_space: ColorSpace::Sdr,
+            hdr: false,
+            effect_time_offset: 0.0,
+            clips: vec![clip("video", 0, 0.0, 10.0, 0.0)],
+        }
+    }
+
+    #[test]
+    fn direct_copy_accepts_only_a_neutral_whole_timeline() {
+        let request = direct_copy_request();
+        assert!(direct_copy_static_eligible(&request));
+
+        let mut transformed = direct_copy_request();
+        transformed.clips[0].scale = 1.01;
+        assert!(!direct_copy_static_eligible(&transformed));
+
+        let mut trimmed = direct_copy_request();
+        trimmed.clips[0].source_start = 0.1;
+        assert!(!direct_copy_static_eligible(&trimmed));
+
+        let mut mixed = direct_copy_request();
+        mixed.clips.push(clip("audio", 1, 0.0, 10.0, 0.0));
+        assert!(!direct_copy_static_eligible(&mixed));
+
+        let mut recoloured = direct_copy_request();
+        recoloured.color_range = concat_media::ColorRange::Full;
+        recoloured.clips[0].color_range = Some(concat_project::model::ColorRange::Full);
+        assert!(!direct_copy_static_eligible(&recoloured));
+    }
+
+    #[test]
+    fn direct_copy_preserves_bytes_and_publishes_only_at_the_end() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("concat-direct-copy-{nonce}"));
+        std::fs::create_dir(&dir).expect("temp directory");
+        let source = dir.join("source.mp4");
+        let output = dir.join("output.mp4");
+        let bytes = vec![0x5a; 2 * 1024 * 1024 + 17];
+        std::fs::write(&source, &bytes).expect("source");
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let mut progress = |frame, total, stage| seen.push((frame, total, stage));
+        let mut reporter = Reporter {
+            progress: &mut progress,
+            cancel: &cancel,
+        };
+        let result = direct_copy_file(&source, &output, 30, &mut reporter).expect("copy");
+        assert_eq!(Path::new(&result), output);
+        assert_eq!(std::fs::read(&output).expect("output"), bytes);
+        assert!(seen.iter().any(|(frame, total, stage)| {
+            *frame == *total && *total == 30 && *stage == "direct copy"
+        }));
+        assert!(!dir.join(".output.concat-direct.mp4").exists());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     /// The monitor draws a wipe and a fade to black as the export does:

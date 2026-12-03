@@ -21,6 +21,7 @@
 
 pub mod brush;
 pub mod cards;
+pub mod cloud;
 pub mod consolidate;
 pub mod crash;
 pub mod cutout;
