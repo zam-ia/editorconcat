@@ -615,6 +615,13 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
     }
 
     let editor = app.global::<Editor>();
+    let eyedropper = app.global::<Eyedropper>();
+    eyedropper.on_request(on_window!(|state, field: ClipTextField| {
+        state.eyedropper_request(field);
+    }));
+    eyedropper.on_cancel(on_window!(|state| {
+        state.eyedropper_cancel();
+    }));
 
     // ── the launch screen ──
     app.on_start_compose(on_window!(|state| {

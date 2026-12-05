@@ -958,6 +958,8 @@ pub struct Studio {
     pub clipboard: Vec<Held>,
     /// The monitor: its frame, and the requests for the next.
     pub monitor: crate::panes::monitor::MonitorPane,
+    /// The inspector colour waiting for one click on the programme monitor.
+    eyedropper: Option<ClipTextField>,
     /// A manually rendered preview and the render still making one. Both are
     /// view state: edits invalidate the revision without touching the project.
     timeline_render: Option<TimelineRenderCache>,
@@ -1966,6 +1968,41 @@ fn unpacked(value: f64) -> slint::Color {
     slint::Color::from_argb_u8(a, r, g, b)
 }
 
+/// Average a 3x3 neighbourhood from a normalised programme-monitor point.
+/// A small average is steadier than a single scaled preview pixel while still
+/// sampling the actual composited frame, not the source or an overlay.
+fn sample_rgba_3x3(
+    pixels: &[slint::Rgba8Pixel],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+) -> Option<(u8, u8, u8)> {
+    if width == 0 || height == 0 || pixels.len() < width as usize * height as usize {
+        return None;
+    }
+    let cx = (x.clamp(0.0, 1.0) * width.saturating_sub(1) as f32).round() as i32;
+    let cy = (y.clamp(0.0, 1.0) * height.saturating_sub(1) as f32).round() as i32;
+    let mut red = 0u32;
+    let mut green = 0u32;
+    let mut blue = 0u32;
+    let mut count = 0u32;
+    for py in (cy - 1).max(0)..=(cy + 1).min(height as i32 - 1) {
+        for px in (cx - 1).max(0)..=(cx + 1).min(width as i32 - 1) {
+            let pixel = pixels[py as usize * width as usize + px as usize];
+            red += u32::from(pixel.r);
+            green += u32::from(pixel.g);
+            blue += u32::from(pixel.b);
+            count += 1;
+        }
+    }
+    Some((
+        (red / count) as u8,
+        (green / count) as u8,
+        (blue / count) as u8,
+    ))
+}
+
 /// A chain's colour knobs, a row each, holding the document's colour or
 /// the default.
 fn chain_colours(chain: &[AppliedFilter]) -> Vec<ColourKnobData> {
@@ -2573,6 +2610,7 @@ impl Studio {
             hover_hush: slint::Timer::default(),
             clipboard: Vec::new(),
             monitor: crate::panes::monitor::MonitorPane::default(),
+            eyedropper: None,
             export: Default::default(),
             settings: crate::panes::settings::SettingsPane::default(),
             relink: crate::panes::relink::RelinkPane::default(),
@@ -6036,6 +6074,63 @@ impl Studio {
         self.apply(Command::AddFont { family, path });
     }
 
+    /// Arm one programme-monitor click for the inspector colour field.
+    pub fn eyedropper_request(&mut self, field: ClipTextField) {
+        self.eyedropper = Some(field);
+    }
+
+    /// Leave sampling mode without changing the project.
+    pub fn eyedropper_cancel(&mut self) {
+        self.eyedropper = None;
+    }
+
+    fn eyedropper_colour(&self, field: ClipTextField) -> Option<slint::Color> {
+        let id = self.edit_targets().into_iter().next()?;
+        let clip = self.clip(&id)?;
+        if clip.kind == model::ClipKind::Text {
+            let text = clip.text.as_ref()?;
+            let value = match field {
+                ClipTextField::Color => &text.color,
+                ClipTextField::StrokeColor => &text.stroke_color,
+                ClipTextField::ShadowColor => &text.shadow_color,
+                ClipTextField::GlowColor => &text.glow_color,
+                ClipTextField::Background => &text.background,
+                _ => return None,
+            };
+            return Some(colour_of(value));
+        }
+        if clip.kind == model::ClipKind::Shape {
+            let shape = clip.shape.as_ref()?;
+            let value = match field {
+                ClipTextField::ShapeFill => &shape.fill,
+                ClipTextField::ShapeStroke => &shape.stroke,
+                ClipTextField::ShapeGradientColor1
+                | ClipTextField::ShapeGradientColor2
+                | ClipTextField::ShapeGradientColor3
+                | ClipTextField::ShapeGradientColor4 => {
+                    let index = match field {
+                        ClipTextField::ShapeGradientColor1 => 0,
+                        ClipTextField::ShapeGradientColor2 => 1,
+                        ClipTextField::ShapeGradientColor3 => 2,
+                        _ => 3,
+                    };
+                    &shape.gradient.as_ref()?.stops.get(index)?.color
+                }
+                _ => return None,
+            };
+            return Some(colour_of(value));
+        }
+        None
+    }
+
+    fn sample_monitor_colour(&self, field: ClipTextField, x: f32, y: f32) -> Option<slint::Color> {
+        let alpha = self.eyedropper_colour(field)?.alpha();
+        let pixels = self.monitor.image.to_rgba8()?;
+        let (red, green, blue) =
+            sample_rgba_3x3(pixels.as_slice(), pixels.width(), pixels.height(), x, y)?;
+        Some(slint::Color::from_argb_u8(alpha, red, green, blue))
+    }
+
     pub fn clip_set_colour(&mut self, field: ClipTextField, value: slint::Color) {
         let ids = self.edit_targets();
         if ids.is_empty() {
@@ -6462,6 +6557,18 @@ impl Studio {
     /// of everything selected that is under the playhead. Empty stage
     /// clears the selection, as an empty lane does.
     pub fn stage_pressed(&mut self, x: f32, y: f32, additive: bool) {
+        if let Some(field) = self.eyedropper.take() {
+            if let Some(colour) = self.sample_monitor_colour(field, x, y) {
+                self.clip_set_colour(field, colour);
+                self.clip_commit();
+            } else {
+                self.notify(
+                    &tf("monitor.previewFailed", &[&"no frame available to sample"]),
+                    true,
+                );
+            }
+            return;
+        }
         if let Some(clip) = self.paint_target() {
             let point = self.stage_to_source(&clip, f64::from(x), f64::from(y));
             self.gesture = Gesture::Paint {
@@ -14276,8 +14383,38 @@ mod tests {
     use super::{
         Command, Footprint, Studio, accepts_text_motion, adjust_key_names, chain_colours,
         chain_rows, custom_frame, custom_rate, fps_of, grading_rows, home_folder, key_commands,
-        packed, place_in, shown, spanish_effect_text, wheel_partners, write_keyable,
+        packed, place_in, sample_rgba_3x3, shown, spanish_effect_text, wheel_partners,
+        write_keyable,
     };
+
+    #[test]
+    fn eyedropper_averages_the_composited_neighbourhood() {
+        let pixels = vec![
+            slint::Rgba8Pixel {
+                r: 9,
+                g: 18,
+                b: 27,
+                a: 255
+            };
+            9
+        ];
+        assert_eq!(sample_rgba_3x3(&pixels, 3, 3, 0.5, 0.5), Some((9, 18, 27)));
+    }
+
+    #[test]
+    fn eyedropper_clamps_frame_edges_without_reading_outside() {
+        let pixels = [slint::Rgba8Pixel {
+            r: 240,
+            g: 120,
+            b: 60,
+            a: 255,
+        }];
+        assert_eq!(
+            sample_rgba_3x3(&pixels, 1, 1, 4.0, -2.0),
+            Some((240, 120, 60))
+        );
+        assert_eq!(sample_rgba_3x3(&[], 0, 0, 0.0, 0.0), None);
+    }
 
     #[test]
     fn text_motion_cards_accept_only_text_clips() {

@@ -378,6 +378,8 @@ export component TextPanel inherits VerticalLayout {
             label: I18n.t("common.color");
             value: root.selected.fill;
             alpha: false;
+            allow-eyedropper: true;
+            picker-field: ClipTextField.color;
             changed(colour) => { root.set-colour(ClipTextField.color, colour); root.commit(); }
         }
 
@@ -407,6 +409,8 @@ export component TextPanel inherits VerticalLayout {
             label: I18n.lang == "es" ? "Color de sombra" : "Shadow colour";
             value: root.selected.shadow-color;
             alpha: false;
+            allow-eyedropper: true;
+            picker-field: ClipTextField.shadow-color;
             changed(colour) => { root.set-colour(ClipTextField.shadow-color, colour); root.commit(); }
         }
         if root.selected.shadow: Param {
@@ -440,6 +444,8 @@ export component TextPanel inherits VerticalLayout {
             label: I18n.lang == "es" ? "Color del resplandor" : "Glow colour";
             value: root.selected.glow-color;
             alpha: false;
+            allow-eyedropper: true;
+            picker-field: ClipTextField.glow-color;
             changed(colour) => { root.set-colour(ClipTextField.glow-color, colour); root.commit(); }
         }
         if root.selected.glow: Param {
@@ -481,6 +487,8 @@ export component TextPanel inherits VerticalLayout {
             label: I18n.t("textPanel.backgroundColor");
             value: root.selected.plate.with-alpha(1);
             alpha: false;
+            allow-eyedropper: true;
+            picker-field: ClipTextField.background;
             changed(shade) => {
                 root.set-colour(ClipTextField.background, shade.with-alpha(root.plate-alpha));
                 root.commit();
@@ -594,6 +602,8 @@ export component TextPanel inherits VerticalLayout {
             label: I18n.t("common.color");
             value: root.selected.stroke;
             alpha: true;
+            allow-eyedropper: true;
+            picker-field: ClipTextField.stroke-color;
             changed(shade) => {
                 root.set-colour(ClipTextField.stroke-color, shade);
                 root.commit();

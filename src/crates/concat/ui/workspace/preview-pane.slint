@@ -11,7 +11,7 @@ import { NumberField } from "../primitives/number-field.slint";
 import { Select } from "../primitives/select.slint";
 import { Pane, PaneHeader } from "pane.slint";
 import { PaneKind, PaneSwitcher } from "pane-switcher.slint";
-import { ClipKind, StageGuideData, StageItemData } from "../timeline/model.slint";
+import { ClipKind, Eyedropper, StageGuideData, StageItemData } from "../timeline/model.slint";
 import { ContextMenu, MenuMetrics, MenuRow } from "../primitives/context-menu.slint";
 
 // The programme monitor: a header that says what the output is, a stage on a
@@ -598,6 +598,7 @@ component StageOverlay inherits Rectangle {
     in property <float> stroke-width;
     in property <bool> stroke-erase;
     in property <bool> painting;
+    in property <bool> eyedropper;
 
     callback pressed(x: float, y: float, additive: bool);
     callback grip-pressed(id: string, grip: int, x: float, y: float);
@@ -623,7 +624,7 @@ component StageOverlay inherits Rectangle {
         property <bool> panning;
         property <bool> snap;
         mouse-cursor: self.panning ? MouseCursor.grabbing
-            : root.painting ? MouseCursor.crosshair : MouseCursor.default;
+            : (root.painting || root.eyedropper) ? MouseCursor.crosshair : MouseCursor.default;
 
         pointer-event(event) => {
             // The right button opens the frame's menu and does nothing
@@ -1060,13 +1061,19 @@ export component PreviewPane inherits Rectangle {
                 y: stage.y;
                 width: stage.width;
                 height: stage.height;
-                items: root.stage-items;
+                // Sampling must see the frame rather than hit a transform
+                // grip. The compositor image itself remains unchanged.
+                items: Eyedropper.active ? [] : root.stage-items;
                 guides: root.stage-guides;
                 stroke-path: root.stroke-path;
                 stroke-width: root.stroke-width;
                 stroke-erase: root.stroke-erase;
-                painting: root.painting;
-                pressed(x, y, additive) => { root.stage-pressed(x, y, additive); }
+                painting: root.painting && !Eyedropper.active;
+                eyedropper: Eyedropper.active;
+                pressed(x, y, additive) => {
+                    if (Eyedropper.active) { Eyedropper.active = false; }
+                    root.stage-pressed(x, y, additive);
+                }
                 grip-pressed(id, grip, x, y) => { root.stage-grip-pressed(id, grip, x, y); }
                 dragged(x, y, snap) => { root.stage-dragged(x, y, snap); }
                 released => { root.stage-released(); }

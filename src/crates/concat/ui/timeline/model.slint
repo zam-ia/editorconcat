@@ -336,6 +336,18 @@ export enum ClipTextField {
     shape-gradient-color-3, shape-gradient-color-4,
 }
 
+/// One-shot colour sampling from the composited programme monitor.
+///
+/// The inspector owns which colour is being edited; the monitor owns the
+/// pixel. Keeping the short-lived hand-off here avoids coupling either pane
+/// to the other and makes Escape cancellation work at the window level.
+export global Eyedropper {
+    in-out property <bool> active;
+    in-out property <ClipTextField> field;
+    callback request(field: ClipTextField);
+    callback cancel();
+}
+
 /// The selected clip, flattened for the inspector.
 ///
 /// One struct rather than a model of one, because there is either a selection
