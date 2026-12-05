@@ -1420,11 +1420,14 @@ pub struct ClipKey {
 
 /// How near two keys on one property have to be to count as the same key.
 ///
-/// A fraction and not a duration, because that is what `at` is. Two
-/// thousandths of a clip is under a frame for anything up to about twenty
-/// seconds, which is the length where "the playhead is on that key" stops
-/// being a question a user can answer by looking.
-pub const KEY_EPSILON: f64 = 0.002;
+/// Key positions are fractions of the clip duration. A tolerance of 0.002
+/// treats several *different frames* as one key on longer clips: on a 60 s
+/// clip it spans 120 ms (over three frames at 30 fps). That makes the add
+/// diamond remove or overwrite a prior key instead of creating the next.
+/// A one-millionth of a clip is still wide enough for f32 UI roundtrips,
+/// while allowing adjacent frames to have independent keys on normal edits.
+/// Keep this shared for clip and effect keys, navigation and split/trim.
+pub const KEY_EPSILON: f64 = 0.000_001;
 
 /// One point of a speed curve.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
