@@ -256,9 +256,9 @@ export component CaptionsDialog inherits Modal {
 
             Text {
                 text: root.from-voice
-                    ? root.data.layout-mode == 3
+                    ? (root.data.layout-mode == 3
                         ? I18n.t("captions.approximateWordTiming")
-                        : I18n.t("captions.manualLineBreaks")
+                        : I18n.t("captions.manualLineBreaks"))
                     : I18n.t("captions.oneTitlePerSentence");
                 color: Theme.fg-dim;
                 font-size: Theme.fs-sm;
