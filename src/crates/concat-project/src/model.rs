@@ -104,6 +104,69 @@ pub struct AudioTrack {
     pub language: String,
 }
 
+/// Non-destructive channel mapping applied to one clip before its ordinary
+/// audio filters. `Original` is omitted from old and new documents alike, so
+/// every 0.2.x project keeps sounding exactly as it did.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AudioChannelRouting {
+    /// Preserve the decoded layout.
+    #[default]
+    Original,
+    /// Copy the left input to both stereo outputs.
+    LeftToBoth,
+    /// Copy the right input to both stereo outputs.
+    RightToBoth,
+    /// Exchange the left and right outputs.
+    Swap,
+    /// Average left and right, then send that mono result to both outputs.
+    DualMono,
+}
+
+impl AudioChannelRouting {
+    /// True for the backward-compatible default; used by serde omission.
+    pub fn is_original(value: &Self) -> bool {
+        *value == Self::Original
+    }
+
+    /// The fixed, internally-authored FFmpeg stage. It never contains user
+    /// input and therefore cannot escape the clip's filter slot.
+    pub fn filter(self) -> &'static str {
+        match self {
+            Self::Original => "",
+            Self::LeftToBoth => "pan=stereo|c0=c0|c1=c0",
+            Self::RightToBoth => "pan=stereo|c0=c1|c1=c1",
+            Self::Swap => "pan=stereo|c0=c1|c1=c0",
+            // -6 dB coefficients avoid the accidental +6 dB sum of two
+            // correlated full-scale channels.
+            Self::DualMono => "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1",
+        }
+    }
+
+    /// Reads the stable order exposed by the inspector.
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::LeftToBoth,
+            2 => Self::RightToBoth,
+            3 => Self::Swap,
+            4 => Self::DualMono,
+            _ => Self::Original,
+        }
+    }
+
+    /// Returns the stable order exposed by the inspector.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Original => 0,
+            Self::LeftToBoth => 1,
+            Self::RightToBoth => 2,
+            Self::Swap => 3,
+            Self::DualMono => 4,
+        }
+    }
+}
+
 /// The levels a media file's picture spans, when the person says so over
 /// whatever the file claims: video range, 16-235, or full range, 0-255.
 /// A screen recording written full and tagged nothing plays grey where it
@@ -2089,6 +2152,9 @@ pub struct Clip {
     /// were told apart and every clip of a file with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_stream: Option<u32>,
+    /// How this clip's selected stream is mapped to the stereo editor mix.
+    #[serde(default, skip_serializing_if = "AudioChannelRouting::is_original")]
+    pub audio_channel_routing: AudioChannelRouting,
     /// True when a video clip's embedded audio is detached out of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
@@ -2226,6 +2292,7 @@ impl Clip {
             filters: Vec::new(),
             video_effects: Vec::new(),
             audio_stream: None,
+            audio_channel_routing: AudioChannelRouting::Original,
             muted: None,
             detached_from: None,
             transition_in: None,

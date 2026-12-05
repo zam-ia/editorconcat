@@ -87,6 +87,9 @@ pub(super) fn apply(
             if let Some(stream) = patch.audio_stream {
                 applied |= assign(&mut clip.audio_stream, stream);
             }
+            if let Some(routing) = patch.audio_channel_routing {
+                applied |= assign(&mut clip.audio_channel_routing, routing);
+            }
             if let Some(background) = patch.background {
                 applied |= assign(&mut clip.background, background.map(Background::tidy));
             }

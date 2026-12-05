@@ -47,8 +47,8 @@ mod tests {
     use crate::doc::DocumentSettings;
     use crate::editor::Editor;
     use crate::model::{
-        AudioTrack, ClipKind, MediaItem, MediaKind, MediaOrigin, Project, SourceColor, TextStyle,
-        TrackRole,
+        AudioChannelRouting, AudioTrack, ClipKind, MediaItem, MediaKind, MediaOrigin, Project,
+        SourceColor, TextStyle, TrackRole,
     };
 
     fn media(path: &str, duration: f64, has_audio: bool) -> Command {
@@ -644,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn a_move_onto_a_clip_lands_in_the_nearest_gap_beside_it() {
+    fn an_unplanned_move_onto_a_clip_is_refused_instead_of_relocated() {
         let (mut editor, media_id, _first) = fixture();
         let video = editor.project().active().tracks[0].id.clone();
         let later = lane(&mut editor, &media_id, &video, &[20.0]);
@@ -653,7 +653,7 @@ mod tests {
         editor
             .apply(move_to(&later[0], 5.0, &video))
             .expect("moves");
-        assert_eq!(start_of(&editor, &later[0]), 10.0);
+        assert_eq!(start_of(&editor, &later[0]), 20.0);
     }
 
     #[test]
@@ -696,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_too_small_for_the_clip_is_passed_over() {
+    fn a_gap_too_small_for_the_clip_is_refused_instead_of_passed_over() {
         let (mut editor, media_id, _first) = fixture();
         let video = editor.project().active().tracks[0].id.clone();
         // [0, 10) and [15, 25): the five-second gap cannot hold ten.
@@ -704,24 +704,96 @@ mod tests {
         editor
             .apply(move_to(&more[1], 11.0, &video))
             .expect("moves");
-        assert_eq!(start_of(&editor, &more[1]), 25.0);
+        assert_eq!(start_of(&editor, &more[1]), 40.0);
     }
 
     #[test]
-    fn a_move_onto_another_lane_avoids_what_is_there() {
+    fn a_vertical_move_swaps_two_simultaneous_layers_without_changing_time() {
         let (mut editor, media_id, _first) = fixture();
         let tracks = editor.project().active().tracks.clone();
         let above = lane(&mut editor, &media_id, &tracks[1].id, &[0.0]);
-        editor
-            .apply(move_to(&above[0], 3.0, &tracks[0].id))
-            .expect("moves");
-        let clip = editor.project().active().clip(&above[0]).expect("there");
-        assert_eq!(clip.track_id, tracks[0].id);
-        assert_eq!(clip.start, 10.0);
+        let below = editor.project().active().clips[0].id.clone();
+        let moves = editor
+            .project()
+            .active()
+            .resolve_vertical_move(&ClipMove {
+                clip_id: above[0].clone(),
+                start: 0.0,
+                track_id: tracks[0].id.clone(),
+            })
+            .moves()
+            .expect("the layers can swap");
+        editor.apply(Command::MoveClips { moves }).expect("moves");
+        let timeline = editor.project().active();
+        let upper = timeline.clip(&above[0]).expect("upper");
+        let lower = timeline.clip(&below).expect("lower");
+        assert_eq!(upper.track_id, tracks[0].id);
+        assert_eq!(lower.track_id, tracks[1].id);
+        assert_eq!(upper.start, 0.0);
+        assert_eq!(lower.start, 0.0);
+
+        editor.undo();
+        let timeline = editor.project().active();
+        assert_eq!(
+            timeline.clip(&above[0]).expect("upper").track_id,
+            tracks[1].id
+        );
+        assert_eq!(timeline.clip(&below).expect("lower").track_id, tracks[0].id);
+        editor.redo();
+        let timeline = editor.project().active();
+        assert_eq!(
+            timeline.clip(&above[0]).expect("upper").track_id,
+            tracks[0].id
+        );
+        assert_eq!(timeline.clip(&below).expect("lower").track_id, tracks[1].id);
     }
 
     #[test]
-    fn a_group_keeps_its_shape_and_moves_as_one() {
+    fn a_vertical_move_to_an_empty_lane_preserves_time_exactly() {
+        let (mut editor, media_id, _first) = fixture();
+        let tracks = editor.project().active().tracks.clone();
+        let above = lane(&mut editor, &media_id, &tracks[1].id, &[12.0]);
+        let moves = editor
+            .project()
+            .active()
+            .resolve_vertical_move(&ClipMove {
+                clip_id: above[0].clone(),
+                start: 12.0,
+                track_id: tracks[2].id.clone(),
+            })
+            .moves()
+            .expect("empty lane");
+        editor.apply(Command::MoveClips { moves }).expect("moves");
+        let clip = editor.project().active().clip(&above[0]).expect("there");
+        assert_eq!(clip.track_id, tracks[2].id);
+        assert_eq!(clip.start, 12.0);
+    }
+
+    #[test]
+    fn a_vertical_move_covering_two_destination_clips_is_invalid() {
+        let (mut editor, media_id, _first) = fixture();
+        let tracks = editor.project().active().tracks.clone();
+        let moving = lane(&mut editor, &media_id, &tracks[1].id, &[0.0]);
+        editor
+            .apply(trim(&moving[0], TrimEdge::End, 15.0, false))
+            .expect("lengthens");
+        let _second = lane(&mut editor, &media_id, &tracks[0].id, &[15.0]);
+        assert!(
+            editor
+                .project()
+                .active()
+                .resolve_vertical_move(&ClipMove {
+                    clip_id: moving[0].clone(),
+                    start: 0.0,
+                    track_id: tracks[0].id.clone(),
+                })
+                .moves()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_group_collision_is_refused_instead_of_shifted_to_a_distant_gap() {
         let (mut editor, media_id, _first) = fixture();
         let tracks = editor.project().active().tracks.clone();
         let a = lane(&mut editor, &media_id, &tracks[1].id, &[20.0]);
@@ -744,8 +816,8 @@ mod tests {
                 ],
             })
             .expect("moves");
-        assert_eq!(start_of(&editor, &a[0]), 10.0);
-        assert_eq!(start_of(&editor, &b[0]), 15.0);
+        assert_eq!(start_of(&editor, &a[0]), 20.0);
+        assert_eq!(start_of(&editor, &b[0]), 25.0);
     }
 
     #[test]
@@ -2813,6 +2885,66 @@ mod tests {
                 .unwrap()
                 .audio_stream,
             None
+        );
+    }
+
+    #[test]
+    fn audio_channel_routing_is_undoable_and_survives_a_document_round_trip() {
+        let (mut editor, _, clip_id) = fixture();
+        assert_eq!(
+            editor
+                .project()
+                .active()
+                .clip(&clip_id)
+                .unwrap()
+                .audio_channel_routing,
+            AudioChannelRouting::Original
+        );
+        editor
+            .apply(Command::UpdateClip {
+                clip_id: clip_id.clone(),
+                patch: ClipPatch {
+                    audio_channel_routing: Some(AudioChannelRouting::LeftToBoth),
+                    ..Default::default()
+                },
+            })
+            .expect("routes");
+        assert_eq!(
+            editor
+                .project()
+                .active()
+                .clip(&clip_id)
+                .unwrap()
+                .audio_channel_routing,
+            AudioChannelRouting::LeftToBoth
+        );
+        assert!(editor.undo());
+        assert_eq!(
+            editor
+                .project()
+                .active()
+                .clip(&clip_id)
+                .unwrap()
+                .audio_channel_routing,
+            AudioChannelRouting::Original
+        );
+        assert!(editor.redo());
+
+        let saved = crate::doc::to_document(&settings(), editor.project());
+        let loaded = crate::doc::from_document(&saved).expect("loads");
+        assert_eq!(
+            loaded
+                .active()
+                .clip(&clip_id)
+                .unwrap()
+                .audio_channel_routing,
+            AudioChannelRouting::LeftToBoth
+        );
+        assert!(
+            !serde_json::to_string(&Project::default())
+                .expect("serializes")
+                .contains("audioChannelRouting"),
+            "old/default projects must not gain a semantic change"
         );
     }
 

@@ -2458,6 +2458,33 @@ export component AudioPanel inherits VerticalLayout {
         }
     }
 
+    if !root.selected.batch-volume: Section {
+        routing := SectionHeader {
+            title: I18n.lang == "es" ? "Canales de audio" : "Audio channels";
+            collapsible: true;
+            summary: (I18n.lang == "es"
+                ? ["Original", "Izquierdo a ambos", "Derecho a ambos", "Intercambiar L/R", "Mezclar L+R a mono dual"]
+                : ["Original", "Left to both", "Right to both", "Swap L/R", "Mix L+R to dual mono"])[root.selected.audio-channel-routing];
+        }
+        if routing.open: SectionBody {
+            Select {
+                options: I18n.lang == "es"
+                    ? ["Original", "Izquierdo a ambos", "Derecho a ambos", "Intercambiar L/R", "Mezclar L+R a mono dual"]
+                    : ["Original", "Left to both", "Right to both", "Swap L/R", "Mix L+R to dual mono"];
+                current: root.selected.audio-channel-routing;
+                changed(index) => {
+                    root.set(ClipField.audio-channel-routing, index);
+                    root.commit();
+                }
+            }
+            Note {
+                text: I18n.lang == "es"
+                    ? "Cambio no destructivo compartido por vista previa y exportación."
+                    : "Non-destructive mapping shared by preview and export.";
+            }
+        }
+    }
+
     Section {
         first: !root.choosing;
         volume := SectionHeader {

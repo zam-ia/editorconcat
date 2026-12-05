@@ -307,9 +307,10 @@ pub(super) fn apply(
                     return Err(CommandError::IncompatibleTrack);
                 }
             }
-            // Onto another clip is never where a move lands: the group goes
-            // to the nearest gap that holds it, and a move whose own clips
-            // would cover each other stays where it was.
+            // A move is exact. Insertions and vertical swaps arrive as an
+            // explicit collision-free arrangement containing every clip they
+            // displace; an ordinary collision is refused instead of silently
+            // moving the selection several seconds away.
             let Some(moves) = timeline.resolve_moves(&moves) else {
                 return Ok(Outcome::default());
             };

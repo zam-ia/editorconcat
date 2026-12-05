@@ -151,7 +151,15 @@ pub fn flatten_timeline_in(
             volume: export_base(clip, KeyProperty::Volume),
             fade_in: clip.fade_in,
             fade_out: clip.fade_out,
-            filter_chain: audio_filter_chain(&clip.filters),
+            filter_chain: {
+                let routing = clip.audio_channel_routing.filter();
+                let effects = audio_filter_chain(&clip.filters);
+                match (routing.is_empty(), effects.is_empty()) {
+                    (true, _) => effects,
+                    (false, true) => routing.to_owned(),
+                    (false, false) => format!("{routing},{effects}"),
+                }
+            },
             speed: clip.speed,
             preserve_pitch: clip.preserve_pitch,
             speed_curve: clip
@@ -434,6 +442,28 @@ mod tests {
             .expect("applies effect");
         let flat = flatten_timeline(editor.project(), None);
         assert_eq!(flat[0].effects, vec![AppliedFilter::new("concat.mono")]);
+    }
+
+    #[test]
+    fn channel_routing_precedes_the_existing_audio_chain() {
+        use concat_project::model::AudioChannelRouting;
+        let (mut editor, _, clip_id) = project_with_clip();
+        editor
+            .apply(Command::UpdateClip {
+                clip_id,
+                patch: ClipPatch {
+                    audio_channel_routing: Some(AudioChannelRouting::LeftToBoth),
+                    filters: Some(vec![AppliedFilter::new("echo")]),
+                    ..Default::default()
+                },
+            })
+            .expect("routes and filters");
+        let flat = flatten_timeline(editor.project(), None);
+        assert_eq!(
+            flat[0].filter_chain,
+            "pan=stereo|c0=c0|c1=c0,aecho=0.8:0.85:250:0.40"
+        );
+        concat_media::audio::validate_chain(&flat[0].filter_chain).expect("safe chain");
     }
 
     /// A clip's mask and its keys reach the engine's clip, which plans

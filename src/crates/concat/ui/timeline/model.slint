@@ -188,7 +188,7 @@ export enum ClipField {
     stabilize, stabilize-smoothness, stabilize-max-zoom, stabilize-tripod,
     /// which of the media's audio tracks the clip plays, as a row of
     /// Editor.audio-tracks
-    audio-track,
+    audio-track, audio-channel-routing,
     /// the mask: its shape as a place in the picker, below zero for none;
     /// whether it keeps the outside; and its numbers, each keyable - the
     /// centre as fractions of the picture from its middle, the box in the
@@ -393,6 +393,8 @@ export struct SelectedClipData {
     /// Editor.audio-tracks; 0 is the file's first, and the only row a file
     /// with one track has
     audio-track: int,
+    /// 0 original, 1 L to both, 2 R to both, 3 swap, 4 dual mono.
+    audio-channel-routing: int,
     speed: float,
     preserve-pitch: bool,
     // the picture's edges and colour

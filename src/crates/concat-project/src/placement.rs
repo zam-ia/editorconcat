@@ -14,6 +14,27 @@ use std::collections::HashSet;
 use crate::commands::ClipMove;
 use crate::model::Timeline;
 
+/// The exact result of a predominantly vertical drag.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VerticalMove {
+    /// The selected clip changes lane and nothing else moves.
+    Move(Vec<ClipMove>),
+    /// The selected clip and the one under it exchange lanes.
+    Swap(Vec<ClipMove>),
+    /// The requested lanes cannot hold the clips at their original times.
+    Invalid,
+}
+
+impl VerticalMove {
+    /// The exact moves the preview and command must apply.
+    pub fn moves(self) -> Option<Vec<ClipMove>> {
+        match self {
+            VerticalMove::Move(moves) | VerticalMove::Swap(moves) => Some(moves),
+            VerticalMove::Invalid => None,
+        }
+    }
+}
+
 /// How far two clips may run into each other and still count as touching:
 /// float seconds that should meet exactly sometimes miss by a hair.
 pub const TOUCH: f64 = 1e-6;
@@ -65,12 +86,13 @@ impl Timeline {
             .unwrap_or(start)
     }
 
-    /// `moves` as they may land: every clip shifted in time by the one
-    /// amount nearest zero that leaves none of them covering a clip that
-    /// stays put, so a group keeps its shape and lands in the nearest gap
-    /// that holds all of it. An unknown clip is dropped, and an unknown
-    /// track leaves its clip on the lane it is on. None when the moved
-    /// clips would cover each other, which no shift in time can fix.
+    /// `moves` exactly as requested when every destination is valid.
+    ///
+    /// This never searches for a distant gap. A drag preview and the final
+    /// command therefore agree: a collision is refused unless the caller
+    /// explicitly planned an insertion or swap that includes every displaced
+    /// clip. An unknown clip is dropped, and an unknown track leaves its clip
+    /// on its current lane.
     pub fn resolve_moves(&self, moves: &[ClipMove]) -> Option<Vec<ClipMove>> {
         let wanted: Vec<(ClipMove, f64)> = moves
             .iter()
@@ -110,42 +132,94 @@ impl Timeline {
             .iter()
             .filter(|clip| !moving.contains(clip.id.as_str()))
             .collect();
-        let earliest = wanted
-            .iter()
-            .map(|(m, _)| m.start)
-            .fold(f64::INFINITY, f64::min);
-        let fits = |shift: f64| {
-            earliest + shift >= -TOUCH
-                && wanted.iter().all(|(m, len)| {
-                    let start = m.start + shift;
-                    !staying.iter().any(|clip| {
-                        clip.track_id == m.track_id
-                            && covers(start, start + len, clip.start, clip.start + clip.duration)
-                    })
-                })
+        let fits = wanted.iter().all(|(wanted, duration)| {
+            !staying.iter().any(|clip| {
+                clip.track_id == wanted.track_id
+                    && covers(
+                        wanted.start,
+                        wanted.start + duration,
+                        clip.start,
+                        clip.start + clip.duration,
+                    )
+            })
+        });
+        fits.then(|| wanted.into_iter().map(|(wanted, _)| wanted).collect())
+    }
+
+    /// Plans a single vertical move without changing either clip's time.
+    /// A clear destination is a move; exactly one compatible obstruction may
+    /// exchange lanes with the dragged clip when both resulting lanes remain
+    /// collision-free. Every other collision is invalid.
+    pub fn resolve_vertical_move(&self, wanted: &ClipMove) -> VerticalMove {
+        let Some(moving) = self.clip(&wanted.clip_id) else {
+            return VerticalMove::Invalid;
         };
-        // Every shift that butts one moved clip against one that stays,
-        // either side, plus none and the one that lands the group at zero.
-        let mut shifts = vec![0.0, -earliest];
-        for (m, len) in &wanted {
-            for clip in staying.iter().filter(|clip| clip.track_id == m.track_id) {
-                shifts.push(clip.start + clip.duration - m.start);
-                shifts.push(clip.start - len - m.start);
-            }
+        let Some(target) = self.track(&wanted.track_id) else {
+            return VerticalMove::Invalid;
+        };
+        if !target.accepts(moving.kind) {
+            return VerticalMove::Invalid;
         }
-        let shift = shifts
-            .into_iter()
-            .filter(|&shift| fits(shift))
-            .min_by(|a, b| a.abs().total_cmp(&b.abs()))?;
-        Some(
-            wanted
-                .into_iter()
-                .map(|(m, _)| ClipMove {
-                    start: (m.start + shift).max(0.0),
-                    ..m
-                })
-                .collect(),
-        )
+        let wanted = ClipMove {
+            clip_id: moving.id.clone(),
+            start: wanted.start.max(0.0),
+            track_id: target.id.clone(),
+        };
+        let ignore_moving = [moving.id.as_str()];
+        if self.is_free(
+            &wanted.track_id,
+            wanted.start,
+            moving.duration,
+            &ignore_moving,
+        ) {
+            return VerticalMove::Move(vec![wanted]);
+        }
+
+        let colliding: Vec<_> = self
+            .clips
+            .iter()
+            .filter(|clip| {
+                clip.id != moving.id
+                    && clip.track_id == wanted.track_id
+                    && covers(
+                        wanted.start,
+                        wanted.start + moving.duration,
+                        clip.start,
+                        clip.start + clip.duration,
+                    )
+            })
+            .collect();
+        let [struck] = colliding.as_slice() else {
+            return VerticalMove::Invalid;
+        };
+        let Some(source) = self.track(&moving.track_id) else {
+            return VerticalMove::Invalid;
+        };
+        if !source.accepts(struck.kind) {
+            return VerticalMove::Invalid;
+        }
+        let ignore_pair = [moving.id.as_str(), struck.id.as_str()];
+        if !self.is_free(
+            &wanted.track_id,
+            wanted.start,
+            moving.duration,
+            &ignore_pair,
+        ) || !self.is_free(
+            &moving.track_id,
+            struck.start,
+            struck.duration,
+            &ignore_pair,
+        ) {
+            return VerticalMove::Invalid;
+        }
+        VerticalMove::Swap(vec![
+            wanted,
+            ClipMove {
+                clip_id: struck.id.clone(),
+                start: struck.start,
+                track_id: moving.track_id.clone(),
+            },
+        ])
     }
 
     /// A single clip as an insertion rather than a search for an empty gap.

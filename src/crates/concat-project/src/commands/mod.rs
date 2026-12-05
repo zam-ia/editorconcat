@@ -13,10 +13,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    AppliedFilter, AudioTrack, Background, Clip, ClipKind, ClipMask, ColorRange, ColorSpace, Crop,
-    CustomFont, Cutout, CutoutMode, Enhanced, Framing, KeyEase, KeyProperty, MediaItem, MediaKind,
-    MediaOrigin, Project, ShapeStyle, SourceColor, SpeedPoint, Stabilize, Stroke, TextStyle,
-    Timeline, Track, TrackRole, Transition, VideoSettings,
+    AppliedFilter, AudioChannelRouting, AudioTrack, Background, Clip, ClipKind, ClipMask,
+    ColorRange, ColorSpace, Crop, CustomFont, Cutout, CutoutMode, Enhanced, Framing, KeyEase,
+    KeyProperty, MediaItem, MediaKind, MediaOrigin, Project, ShapeStyle, SourceColor, SpeedPoint,
+    Stabilize, Stroke, TextStyle, Timeline, Track, TrackRole, Transition, VideoSettings,
 };
 
 mod audio;
@@ -181,6 +181,9 @@ pub struct ClipPatch {
     )]
     #[cfg_attr(feature = "schema", schemars(with = "Option<u32>"))]
     pub audio_stream: Option<Option<u32>>,
+    /// Non-destructive mapping of the selected stream into the stereo mix.
+    #[serde(default)]
+    pub audio_channel_routing: Option<AudioChannelRouting>,
     /// The clip's own background over the timeline's: absent leaves it
     /// alone, null goes back to following the timeline's, a value - black
     /// included - is the clip's own. See `Clip::background`.

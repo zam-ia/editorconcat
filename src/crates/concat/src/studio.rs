@@ -1228,6 +1228,13 @@ fn audio_track_label(track: &model::AudioTrack, position: usize) -> String {
     format!("{name} · {layout}")
 }
 
+/// Text-motion cards are deliberately narrower than ordinary transform
+/// keyframes. A video, still, shape or adjustment layer must never inherit a
+/// title animation merely because the same context-menu action reached it.
+fn accepts_text_motion(kind: model::ClipKind) -> bool {
+    kind == model::ClipKind::Text
+}
+
 fn kind_of(clip: &Clip) -> ClipKind {
     match clip.kind {
         model::ClipKind::Video => ClipKind::Video,
@@ -1686,6 +1693,9 @@ fn clip_commands(id: &str, before: &Clip, after: &Clip) -> Vec<Command> {
     }
     if after.audio_stream != before.audio_stream {
         patch.audio_stream = Some(after.audio_stream);
+    }
+    if after.audio_channel_routing != before.audio_channel_routing {
+        patch.audio_channel_routing = Some(after.audio_channel_routing);
     }
     if after.flip_h != before.flip_h {
         patch.flip_h = Some(after.flip_h);
@@ -5183,6 +5193,9 @@ impl Studio {
                     return;
                 };
                 let threshold = 8.0 * self.lanes.seconds_per_pixel;
+                let rows = nearest_row(lanes, row_top(lanes, anchor.row) + pixels) - anchor.row;
+                let horizontal_pixels = seconds / self.lanes.seconds_per_pixel.max(0.000_001);
+                let vertical = rows != 0 && pixels.abs() >= horizontal_pixels.abs();
                 // Every moving clip's two edges, where the pointer would
                 // put them, and the shift that lands the nearest on a target.
                 let moving: Vec<&str> = origins.iter().map(|origin| origin.clip.as_str()).collect();
@@ -5195,8 +5208,14 @@ impl Studio {
                     })
                     .flatten()
                     .collect();
-                let shift = seconds + self.snap_shift(&edges, threshold, &moving);
-                let rows = nearest_row(lanes, row_top(lanes, anchor.row) + pixels) - anchor.row;
+                // A predominantly vertical drag keeps its original time. A
+                // small horizontal hand wobble must not invoke snapping or
+                // send a layer to another temporal gap.
+                let shift = if vertical {
+                    0.0
+                } else {
+                    seconds + self.snap_shift(&edges, threshold, &moving)
+                };
                 let count = self.timeline().tracks.len() as i32;
                 let moves: Vec<ClipMove> = origins
                     .iter()
@@ -5216,11 +5235,13 @@ impl Studio {
                         })
                     })
                     .collect();
-                // One clip dropped onto another is an insertion: the struck
-                // clip and only the neighbours that no longer fit slide
-                // ahead. Groups keep the older nearest-gap rule so their
-                // shape cannot be torn apart by separate lane ripples.
-                let landed = if moves.len() == 1 {
+                // A vertical drag is exact: clear space preserves time and a
+                // single obstruction swaps lanes when that arrangement is
+                // valid. Horizontal single-clip drags keep the explicit
+                // insertion preview. Groups never search for a distant gap.
+                let landed = if vertical && moves.len() == 1 {
+                    self.timeline().resolve_vertical_move(&moves[0]).moves()
+                } else if moves.len() == 1 {
                     self.timeline().resolve_insert_move(&moves[0])
                 } else {
                     self.timeline().resolve_moves(&moves)
@@ -5525,6 +5546,10 @@ impl Studio {
                     // there were tracks to choose.
                     let row = value.max(0.0) as usize;
                     clip.audio_stream = (row > 0).then(|| audio_tracks.get(row).copied()).flatten();
+                }
+                ClipField::AudioChannelRouting => {
+                    clip.audio_channel_routing =
+                        model::AudioChannelRouting::from_index(value.max(0.0) as usize);
                 }
                 ClipField::StretchX => clip.stretch_x = value.clamp(0.1, 10.0),
                 ClipField::StretchY => clip.stretch_y = value.clamp(0.1, 10.0),
@@ -11431,6 +11456,7 @@ impl Studio {
                 .media_by_id(&clip.media_id)
                 .map_or(0, |item| item.audio_track_position(clip.audio_stream))
                 as i32,
+            audio_channel_routing: clip.audio_channel_routing.index() as i32,
             speed: clip.speed as f32,
             preserve_pitch: clip.preserve_pitch,
             flip_h: clip.flip_h,
@@ -13444,7 +13470,7 @@ impl Studio {
         let Some(clip) = self.clip(id).cloned() else {
             return;
         };
-        if clip.kind != model::ClipKind::Text || self.locked(&clip.track_id) {
+        if !accepts_text_motion(clip.kind) || self.locked(&clip.track_id) {
             return;
         }
         let Some((mut style, final_y, font)) = self
@@ -13625,14 +13651,7 @@ impl Studio {
         let Some(clip) = self.clip(id).cloned() else {
             return;
         };
-        if !matches!(
-            clip.kind,
-            model::ClipKind::Video
-                | model::ClipKind::Image
-                | model::ClipKind::Text
-                | model::ClipKind::Shape
-        ) || self.locked(&clip.track_id)
-        {
+        if clip.kind != model::ClipKind::Text || self.locked(&clip.track_id) {
             return;
         }
 
@@ -14255,10 +14274,25 @@ pub(crate) fn audio_specs(clips: &[concat_export::ExportClip]) -> Vec<ClipSpec> 
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, Footprint, Studio, adjust_key_names, chain_colours, chain_rows, custom_frame,
-        custom_rate, fps_of, grading_rows, home_folder, key_commands, packed, place_in, shown,
-        spanish_effect_text, wheel_partners, write_keyable,
+        Command, Footprint, Studio, accepts_text_motion, adjust_key_names, chain_colours,
+        chain_rows, custom_frame, custom_rate, fps_of, grading_rows, home_folder, key_commands,
+        packed, place_in, shown, spanish_effect_text, wheel_partners, write_keyable,
     };
+
+    #[test]
+    fn text_motion_cards_accept_only_text_clips() {
+        use concat_project::model::ClipKind;
+        assert!(accepts_text_motion(ClipKind::Text));
+        for kind in [
+            ClipKind::Video,
+            ClipKind::Audio,
+            ClipKind::Image,
+            ClipKind::Layer,
+            ClipKind::Shape,
+        ] {
+            assert!(!accepts_text_motion(kind), "{kind:?} must remain untouched");
+        }
+    }
 
     #[test]
     fn bundled_effect_controls_have_spanish_inspector_words() {
