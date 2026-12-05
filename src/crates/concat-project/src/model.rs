@@ -3088,3 +3088,56 @@ impl Timeline {
             .fold(0.0, f64::max)
     }
 }
+
+#[cfg(test)]
+mod keyframe_precision_tests {
+    use super::*;
+
+    /// On a sixty-second clip, the old normalized 0.002 tolerance swallowed
+    /// more than three frames at 30 fps. Neighbouring frames must stay separate.
+    #[test]
+    fn successive_frames_on_a_long_clip_hold_independent_scale_keys() {
+        let mut clip = Clip::blank(
+            "keyframe-test",
+            "V1",
+            ClipKind::Video,
+            "Long video",
+            0.0,
+            60.0,
+        );
+        let fps = 30.0;
+        let duration = 60.0;
+        let positions = [10.0, 10.0 + 1.0 / fps, 10.0 + 2.0 / fps];
+        for (index, seconds) in positions.into_iter().enumerate() {
+            let at = seconds / duration;
+            clip.set_key(
+                KeyProperty::Scale,
+                at,
+                1.0 + index as f64 * 0.25,
+                KeyEase::LINEAR,
+            );
+        }
+        let keys: Vec<_> = clip.keys_on(KeyProperty::Scale).collect();
+        assert_eq!(keys.len(), 3, "one key per actual frame, not one per 0.2% of the clip");
+        assert!(keys.windows(2).all(|pair| pair[0].at < pair[1].at));
+        assert_eq!(clip.value_at(KeyProperty::Scale, positions[1] / duration), 1.25);
+        assert!(clip.clear_key(KeyProperty::Scale, positions[1] / duration));
+        assert_eq!(clip.keys_on(KeyProperty::Scale).count(), 2);
+        assert!(clip.key_at(KeyProperty::Scale, positions[0] / duration).is_some());
+        assert!(clip.key_at(KeyProperty::Scale, positions[2] / duration).is_some());
+    }
+
+    #[test]
+    fn successive_frames_have_independent_adjustment_effect_keys() {
+        let mut effect = AppliedFilter::new("concat.adjust");
+        let first = 15.0 / 90.0;
+        let next = (15.0 + 1.0 / 30.0) / 90.0;
+        effect.set_key("exposure", first, 0.0, KeyEase::LINEAR);
+        effect.set_key("exposure", next, 0.5, KeyEase::LINEAR);
+        assert_eq!(effect.keys_on("exposure").len(), 2);
+        assert!(effect.key_at("exposure", first).is_some());
+        assert!(effect.key_at("exposure", next).is_some());
+        assert!(effect.clear_key("exposure", next));
+        assert_eq!(effect.keys_on("exposure").len(), 1);
+    }
+}
