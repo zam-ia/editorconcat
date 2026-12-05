@@ -18,7 +18,7 @@
 
 mod layout;
 
-use layout::{layout_segment, CaptionLayout};
+use layout::{CaptionLayout, layout_segment};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

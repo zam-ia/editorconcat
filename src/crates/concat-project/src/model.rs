@@ -3185,13 +3185,26 @@ mod keyframe_precision_tests {
             );
         }
         let keys: Vec<_> = clip.keys_on(KeyProperty::Scale).collect();
-        assert_eq!(keys.len(), 3, "one key per actual frame, not one per 0.2% of the clip");
+        assert_eq!(
+            keys.len(),
+            3,
+            "one key per actual frame, not one per 0.2% of the clip"
+        );
         assert!(keys.windows(2).all(|pair| pair[0].at < pair[1].at));
-        assert_eq!(clip.value_at(KeyProperty::Scale, positions[1] / duration), 1.25);
+        assert_eq!(
+            clip.value_at(KeyProperty::Scale, positions[1] / duration),
+            1.25
+        );
         assert!(clip.clear_key(KeyProperty::Scale, positions[1] / duration));
         assert_eq!(clip.keys_on(KeyProperty::Scale).count(), 2);
-        assert!(clip.key_at(KeyProperty::Scale, positions[0] / duration).is_some());
-        assert!(clip.key_at(KeyProperty::Scale, positions[2] / duration).is_some());
+        assert!(
+            clip.key_at(KeyProperty::Scale, positions[0] / duration)
+                .is_some()
+        );
+        assert!(
+            clip.key_at(KeyProperty::Scale, positions[2] / duration)
+                .is_some()
+        );
     }
 
     #[test]
