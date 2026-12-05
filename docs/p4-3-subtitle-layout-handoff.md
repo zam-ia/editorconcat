@@ -47,3 +47,17 @@ The user already has Codex working on P4.1 (vertical timeline placements, per-ti
 Installation directory: `C:\Users\USER\AppData\Local\Programs\Concat-Ligero\concat.exe`. Build candidate separately, back up installed executable and project/prefs, test, then install and verify desktop shortcut and export; rollback on failure.
 
 Do not merge into main or delete historical branches until the integrated candidate is tested, reviewed and the user confirms readiness. Branch cleanup requires verification of unique commits and explicit approval.
+
+## Consolidation update — 5 December 2026
+
+The caption-specific commits were cherry-picked after P4.1 and P4.2 onto
+`feature/concat-p4-1-p4-3-consolidation`; no blind merge or ancestry duplicate
+was used. The approximate word allocator now reserves a 120 ms readability
+floor when the segment permits it and combines the tail of extremely short
+segments rather than creating flickering cues.
+
+The pure layout suite was executed locally: **6 passed, 0 failed**. The full
+`concat-project` suite was also executed after integration: **164 passed, 0
+failed**. Full `concat` checking and Windows GUI/export acceptance remain pending
+because the two single-job attempts were stopped when free RAM crossed the
+mandatory 1 GiB safety threshold. The installed application was not replaced.
