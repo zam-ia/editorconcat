@@ -45,6 +45,8 @@ export struct CaptionsSheetData {
     placement: int,
     /// 0 Small, 1 Medium, 2 Large
     size: int,
+    /// 0 one line, 1 two, 2 three, 3 approximate word by word.
+    layout-mode: int,
     running: bool,
     /// 0..1: where the transcription surely is.
     progress: float,
@@ -74,6 +76,7 @@ export component CaptionsDialog inherits Modal {
     callback model-changed(index: int);
     callback placement-changed(index: int);
     callback size-changed(index: int);
+    callback layout-changed(index: int);
     callback begin();
     callback cancel();
     callback import-srt();
@@ -237,9 +240,25 @@ export component CaptionsDialog inherits Modal {
                 }
             }
 
+            if root.from-voice: DialogRow {
+                label: I18n.t("captions.layout");
+                SegmentedControl {
+                    options: [
+                        I18n.t("captions.oneLine"),
+                        I18n.t("captions.twoLines"),
+                        I18n.t("captions.threeLines"),
+                        I18n.t("captions.wordByWord"),
+                    ];
+                    current: root.data.layout-mode;
+                    changed(index) => { root.layout-changed(index); }
+                }
+            }
+
             Text {
                 text: root.from-voice
-                    ? I18n.t("captions.oneTitlePerPhrase")
+                    ? root.data.layout-mode == 3
+                        ? I18n.t("captions.approximateWordTiming")
+                        : I18n.t("captions.manualLineBreaks")
                     : I18n.t("captions.oneTitlePerSentence");
                 color: Theme.fg-dim;
                 font-size: Theme.fs-sm;
