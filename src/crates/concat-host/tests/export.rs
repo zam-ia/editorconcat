@@ -1792,7 +1792,9 @@ fn every_edit_still_exports() {
     exported.expect_quiet(19.0);
 
     let sound_track = studio
-        .apply(Command::AddTrack { bottom: false })
+        // Audio lanes live below the main visual spine. Since track roles are
+        // explicit, adding a top lane creates a visual-only destination.
+        .apply(Command::AddTrack { bottom: true })
         .expect("a new track has an id");
     studio.apply(Command::AddClip {
         media_id: aac,

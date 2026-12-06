@@ -1,16 +1,20 @@
 # Concat Ligero P4.4 — Windows release acceptance
 
-**Date:** 5 December 2026  
-**Branch:** `feature/concat-p4-4-windows-release-acceptance`  
+**Date:** 6 December 2026
+**Branch:** `feature/concat-p4-4-windows-release-acceptance`
 **Base:** `072d96e5fa66f4c472dd748f60029ca5c8950229`
 
 ## Release decision
 
-**BLOCKED — not installed.** The consolidated source tests that could run
-safely pass, but this laptop did not complete either the monolithic `concat`
-check or the Windows candidate build while retaining the required 1 GiB of free
-physical memory. No new executable exists, so Whisper, GUI/SRT and H.264 release
-acceptance cannot honestly be marked as executed.
+**REMOTE CANDIDATE PENDING — not installed.** The consolidated source tests
+that could run safely pass, but this laptop did not complete either the
+monolithic `concat` check or the Windows candidate build while retaining the
+required 1 GiB of free physical memory. Windows CI completed the bounded
+one-job compile and its general test run, but its isolated export regression
+test exposed a stale test setup: it created a visual lane before inserting AAC.
+That setup has been corrected to create an audio lane and is awaiting a new CI
+candidate run. No new executable exists yet, so Whisper, GUI/SRT and H.264
+release acceptance cannot honestly be marked as executed.
 
 The installed executable was not changed.
 
@@ -86,6 +90,8 @@ It predates P4.4 and is **not** a release candidate.
 | P4.3 pure caption layout | PASS | 6 passed, 0 failed: 1/2/3 lines, Spanish punctuation, approximate word cues, minimum readable duration |
 | Full `cargo check -p concat -j1` | NOT COMPLETED | stopped below the 1 GiB gate; it is not approved |
 | `quick` Windows candidate | NOT BUILT | stopped at 0.01 GiB free RAM; old executable was not reused |
+| Windows CI general suite | PASS | 1036 tests passed with one build job; the long export contract ran separately |
+| `every_edit_still_exports` | FIX PENDING CI | failed after 80.84 s because the test created a visual lane for AAC; the test now creates the required audio lane |
 
 The final authorized attempt started with 10.46 GiB free and was stopped at
 0.89 GiB free; `rustc` had reached 9.45 GiB working set / 11.77 GiB private.
@@ -100,6 +106,14 @@ the package contains the required `win-x64` DLL and import library.
 The Windows CI compile/test steps are also restricted to one build job so the
 remote evidence follows the same bounded-concurrency requirement as the local
 release gate.
+
+The next Windows run reached the isolated export contract after the general
+suite passed. It failed at `AddClip { media_id: "m5", track_id: "t17" }` with
+`That clip type is not compatible with the destination track.` The P4 timeline
+correctly rejects audio on a visual lane; only the older export fixture was
+wrong. The fixture now calls `AddTrack { bottom: true }`, preserving explicit
+V/A track safety. Locally, the focused A2–A6 test then executed one test and
+passed, followed by the complete `concat-project` run: 164 passed, 0 failed.
 
 The cuentagotas tests and text-animation isolation tests live in the monolithic
 `concat` test target. They were written and Slint generation accepted the UI in
