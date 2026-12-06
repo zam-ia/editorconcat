@@ -97,6 +97,9 @@ GitHub release URL for ONNX Runtime 1.28.0 returned HTTP 404. The Windows job
 now uses the official Microsoft NuGet 1.28.0 package, pinned to SHA-256
 `769D1D3EA8AB6CD69F737C9DD4D4462AA4AD0CCFA106EAF506EFC40D7BEAD5DB`;
 the package contains the required `win-x64` DLL and import library.
+The Windows CI compile/test steps are also restricted to one build job so the
+remote evidence follows the same bounded-concurrency requirement as the local
+release gate.
 
 The cuentagotas tests and text-animation isolation tests live in the monolithic
 `concat` test target. They were written and Slint generation accepted the UI in
