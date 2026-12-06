@@ -92,6 +92,12 @@ The final authorized attempt started with 10.46 GiB free and was stopped at
 The branch now prepares the same one-job `quick` build as a non-release Windows
 CI artifact so the laptop is not forced below the safety threshold.
 
+The first CI run was blocked before compilation because Microsoft's former
+GitHub release URL for ONNX Runtime 1.28.0 returned HTTP 404. The Windows job
+now uses the official Microsoft NuGet 1.28.0 package, pinned to SHA-256
+`769D1D3EA8AB6CD69F737C9DD4D4462AA4AD0CCFA106EAF506EFC40D7BEAD5DB`;
+the package contains the required `win-x64` DLL and import library.
+
 The cuentagotas tests and text-animation isolation tests live in the monolithic
 `concat` test target. They were written and Slint generation accepted the UI in
 the earlier check, but the full target did not finish; they are not marked PASS.

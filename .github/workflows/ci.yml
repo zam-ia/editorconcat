@@ -301,11 +301,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          & "$env:ProgramFiles\Git\bin\bash.exe" scripts/ci/fetch.sh onnxruntime-win-x64 onnxruntime.zip
+          # Microsoft no longer publishes the 1.28.0 native ZIP at the URL
+          # previously pinned here. Its official NuGet package contains the
+          # same native Windows DLL/import library and remains available.
+          & "$env:ProgramFiles\Git\bin\bash.exe" scripts/ci/fetch.sh onnxruntime-nuget onnxruntime-nuget.zip
           if ($LASTEXITCODE -ne 0) { throw "the ONNX Runtime download failed" }
-          Expand-Archive onnxruntime.zip -DestinationPath .
-          $lib = "$PWD\onnxruntime-win-x64-$env:ORT_VERSION\lib"
+          Expand-Archive onnxruntime-nuget.zip -DestinationPath onnxruntime-nuget
+          $lib = "$PWD\onnxruntime-nuget\runtimes\win-x64\native"
           if (-not (Test-Path "$lib\onnxruntime.lib")) { throw "$lib\onnxruntime.lib is not there" }
+          if (-not (Test-Path "$lib\onnxruntime.dll")) { throw "$lib\onnxruntime.dll is not there" }
           "ORT_LIB_LOCATION=$lib" | Out-File -FilePath $env:GITHUB_ENV -Append
           "ORT_PREFER_DYNAMIC_LINK=1" | Out-File -FilePath $env:GITHUB_ENV -Append
           $lib | Out-File -FilePath $env:GITHUB_PATH -Append
