@@ -35,11 +35,16 @@ parallelism:
   started with 9.57 GiB free. It delayed the peak but did not bound it: `rustc`
   ultimately reached 8.08 GiB working set / 9.39 GiB private and the run was
   stopped at exactly 1.00 GiB free. The unproven profile change was reverted.
+- After explicit user authorization, all 14 Chrome processes were closed and
+  free physical memory rose to 10.46 GiB. A third cached `quick` build with the
+  original 256 codegen units still grew to 9.45 GiB working set / 11.77 GiB
+  private memory and crossed the safety gate at 0.89 GiB free. It was stopped
+  immediately. This confirms that closing the browser alone is insufficient.
 - The machine had 16 GiB installed and a 29.44 GiB commit limit. Commit space
   was still available; the release gate is physical-memory headroom and severe
   paging risk, not page-file exhaustion.
-- Multiple Chrome/Brave/ChatGPT processes occupied several GiB. They belong to
-  the user and were not closed or modified.
+- Chrome was closed only after the user explicitly allowed it. No other user
+  application was terminated.
 
 The expensive stages are therefore (1) Slint code generation/build-script
 memory and (2) parsing/type-checking/code-generating the single large `concat`
@@ -81,6 +86,11 @@ It predates P4.4 and is **not** a release candidate.
 | P4.3 pure caption layout | PASS | 6 passed, 0 failed: 1/2/3 lines, Spanish punctuation, approximate word cues, minimum readable duration |
 | Full `cargo check -p concat -j1` | NOT COMPLETED | stopped below the 1 GiB gate; it is not approved |
 | `quick` Windows candidate | NOT BUILT | stopped at 0.01 GiB free RAM; old executable was not reused |
+
+The final authorized attempt started with 10.46 GiB free and was stopped at
+0.89 GiB free; `rustc` had reached 9.45 GiB working set / 11.77 GiB private.
+The branch now prepares the same one-job `quick` build as a non-release Windows
+CI artifact so the laptop is not forced below the safety threshold.
 
 The cuentagotas tests and text-animation isolation tests live in the monolithic
 `concat` test target. They were written and Slint generation accepted the UI in
@@ -124,9 +134,7 @@ installed executable is still the rollback version.
 
 ## Requirement to resume safely
 
-Resume only after at least 10.5–11 GiB of physical RAM is free before the
-`concat` stage, ideally by the user closing browser/editor applications or by
-building on a Windows machine with 24–32 GiB RAM. Do not terminate user processes
-automatically. Keep `-j1`, the portable dependencies and the existing cache.
-Once a candidate finishes, run every pending acceptance item above before
-installation.
+The measured peak proves that 10.46 GiB free is insufficient. Build on a
+Windows machine with 24–32 GiB RAM or use the branch's Windows CI acceptance
+artifact. Keep `-j1`, portable dependencies and valid caches. Once a candidate
+finishes, run every pending acceptance item above before installation.
