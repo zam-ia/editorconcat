@@ -28,6 +28,13 @@ parallelism:
   1.14 GiB working set. At the hand-off from Slint generation to the monolithic
   Rust crate, free physical RAM fell from 1.24 GiB to 0.01 GiB and the build was
   interrupted immediately.
+- A second run started with 8.45 GiB free. With the configured 256 codegen units,
+  `rustc` reached 8.13 GiB working set and 10.47 GiB private memory; the run was
+  stopped at 0.93 GiB free.
+- One bounded experiment changed only package `concat` to 16 codegen units and
+  started with 9.57 GiB free. It delayed the peak but did not bound it: `rustc`
+  ultimately reached 8.08 GiB working set / 9.39 GiB private and the run was
+  stopped at exactly 1.00 GiB free. The unproven profile change was reverted.
 - The machine had 16 GiB installed and a 29.44 GiB commit limit. Commit space
   was still available; the release gate is physical-memory headroom and severe
   paging risk, not page-file exhaustion.
@@ -117,9 +124,9 @@ installed executable is still the rollback version.
 
 ## Requirement to resume safely
 
-Resume only after at least 7–8 GiB of physical RAM is free before the `concat`
-stage, ideally by the user closing browser/editor applications or by building on
-a Windows machine with 24–32 GiB RAM. Do not terminate user processes
+Resume only after at least 10.5–11 GiB of physical RAM is free before the
+`concat` stage, ideally by the user closing browser/editor applications or by
+building on a Windows machine with 24–32 GiB RAM. Do not terminate user processes
 automatically. Keep `-j1`, the portable dependencies and the existing cache.
 Once a candidate finishes, run every pending acceptance item above before
 installation.
