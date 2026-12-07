@@ -28,6 +28,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use concat_effects::Catalogue;
 use concat_effects::manifest::Kind as PackageKind;
@@ -605,6 +606,11 @@ pub struct DropPlan {
     pub start: f32,
     pub duration: f32,
     pub row: i32,
+    /// The pointed lane is compatible but already occupied over this span.
+    /// Audio is meant to layer (voice, music, ambience and SFX), so the
+    /// release asks the project command to mint another A lane atomically
+    /// instead of rippling the existing mix out of the way.
+    pub new_track: bool,
 }
 
 /// Every model the window is handed, kept for its lifetime rather than
@@ -700,7 +706,9 @@ pub struct Models {
     /// The families a title can be set in; see `Studio::font_families`.
     pub font_families: Rc<VecModel<SharedString>>,
     /// Those of them the font picker's search lets through.
-    pub font_matches: Rc<VecModel<SharedString>>,
+    pub font_matches: Rc<VecModel<FontFamilyData>>,
+    /// The real faces available for the family highlighted in the picker.
+    pub font_variants: Rc<VecModel<FontVariantData>>,
 }
 
 impl Models {
@@ -769,6 +777,7 @@ impl Models {
             language_presets: Rc::new(VecModel::default()),
             font_families: Rc::new(VecModel::default()),
             font_matches: Rc::new(VecModel::default()),
+            font_variants: Rc::new(VecModel::default()),
         }
     }
 }
@@ -789,6 +798,93 @@ pub fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, next: Vec<T>) {
     }
     for value in tail {
         model.push(value);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AudioMeterScope {
+    Clip(String),
+    Mix(String),
+}
+
+struct AudioMeterState {
+    scope_index: i32,
+    context: Option<AudioMeterScope>,
+    targets: Vec<String>,
+    target: concat_media::audio_meter::NormalizationTarget,
+    mode: concat_media::audio_meter::NormalizationMode,
+    before: Option<concat_media::audio_meter::LoudnessMeasurement>,
+    after: Option<concat_media::audio_meter::LoudnessMeasurement>,
+    revision: u64,
+    busy: bool,
+    progress: f32,
+    cancel: Option<Arc<AtomicBool>>,
+    job: u64,
+    message: String,
+}
+
+impl Default for AudioMeterState {
+    fn default() -> Self {
+        Self {
+            scope_index: 0,
+            context: None,
+            targets: Vec::new(),
+            target: concat_media::audio_meter::NormalizationTarget::default(),
+            mode: concat_media::audio_meter::NormalizationMode::default(),
+            before: None,
+            after: None,
+            revision: 0,
+            busy: false,
+            progress: 0.0,
+            cancel: None,
+            job: 0,
+            message: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScopeKey {
+    revision: u64,
+    time: f64,
+    width: u32,
+    height: u32,
+    color_space: model::ColorSpace,
+}
+
+struct ColorScopeState {
+    enabled: bool,
+    busy: bool,
+    wanted: bool,
+    job: u64,
+    playback_tick: u8,
+    key: Option<ScopeKey>,
+    histogram: slint::Image,
+    waveform: slint::Image,
+    parade: slint::Image,
+    vectorscope: slint::Image,
+    signal: String,
+    milliseconds: f32,
+    clipped: bool,
+}
+
+impl Default for ColorScopeState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            busy: false,
+            wanted: false,
+            job: 0,
+            playback_tick: 0,
+            key: None,
+            histogram: slint::Image::default(),
+            waveform: slint::Image::default(),
+            parade: slint::Image::default(),
+            vectorscope: slint::Image::default(),
+            signal: String::new(),
+            milliseconds: 0.0,
+            clipped: false,
+        }
     }
 }
 
@@ -862,6 +958,8 @@ pub struct Studio {
     pub clipboard: Vec<Held>,
     /// The monitor: its frame, and the requests for the next.
     pub monitor: crate::panes::monitor::MonitorPane,
+    /// The inspector colour waiting for one click on the programme monitor.
+    eyedropper: Option<ClipTextField>,
     /// A manually rendered preview and the render still making one. Both are
     /// view state: edits invalidate the revision without touching the project.
     timeline_render: Option<TimelineRenderCache>,
@@ -1008,6 +1106,13 @@ pub struct Studio {
     pub source: Option<crate::source::Source>,
     /// The VU meters' feed; see `crate::meters`.
     pub meters: crate::meters::MeterFeed,
+    /// Offline R128 measurement of the selected clip or final mix. Results
+    /// are view state and stamped with the document revision that produced
+    /// them; only the applied gain becomes a project command.
+    audio_meter: AudioMeterState,
+    /// Display-referred colour scopes for the processed monitor frame.
+    /// Images and analysis stamps are view state and never enter the project.
+    color_scopes: ColorScopeState,
     /// The voiceover take, while one runs.
     pub voiceover: crate::panes::voiceover::VoiceoverPane,
     /// Every speaker the voice engine offers, in its own order.
@@ -1019,14 +1124,25 @@ pub struct Studio {
     /// project a title is set in one of them registers the file so the
     /// painter finds it. See `presets::installed_fonts`.
     pub installed_fonts: Vec<(String, String)>,
+    /// Metadata for fonts imported into Concat's own directory. Cached at
+    /// launch/import so opening the picker never reparses font files.
+    pub installed_font_catalogue: Vec<concat_text::FontFamilyInfo>,
     /// The families the machine has, found on a worker after the window is
     /// up - the system's fonts take a moment to read - and empty until then.
     pub system_fonts: Vec<String>,
+    /// Real families and faces discovered on the worker. The bundled faces
+    /// are included and marked separately by `concat-text`.
+    pub system_font_catalogue: Vec<concat_text::FontFamilyInfo>,
     /// A fingerprint of what `font_families` was last published from, so
     /// a publish that changes none of it leaves the picker's list alone.
     fonts_published: std::cell::Cell<Option<u64>>,
     /// What the font picker's search box holds.
     pub font_query: String,
+    /// Font picker category: all, favourites, recent, serif, sans, mono,
+    /// script or imported.
+    pub font_filter: i32,
+    /// The family whose real variants are visible in the lower picker.
+    pub font_active_family: String,
     /// The families and the query the search's matches were last
     /// published from, hashed.
     font_search_published: std::cell::Cell<Option<u64>>,
@@ -1112,6 +1228,13 @@ fn audio_track_label(track: &model::AudioTrack, position: usize) -> String {
         channels => tf("studio.channels", &[&channels]),
     };
     format!("{name} · {layout}")
+}
+
+/// Text-motion cards are deliberately narrower than ordinary transform
+/// keyframes. A video, still, shape or adjustment layer must never inherit a
+/// title animation merely because the same context-menu action reached it.
+fn accepts_text_motion(kind: model::ClipKind) -> bool {
+    kind == model::ClipKind::Text
 }
 
 fn kind_of(clip: &Clip) -> ClipKind {
@@ -1573,6 +1696,9 @@ fn clip_commands(id: &str, before: &Clip, after: &Clip) -> Vec<Command> {
     if after.audio_stream != before.audio_stream {
         patch.audio_stream = Some(after.audio_stream);
     }
+    if after.audio_channel_routing != before.audio_channel_routing {
+        patch.audio_channel_routing = Some(after.audio_channel_routing);
+    }
     if after.flip_h != before.flip_h {
         patch.flip_h = Some(after.flip_h);
     }
@@ -1595,6 +1721,9 @@ fn clip_commands(id: &str, before: &Clip, after: &Clip) -> Vec<Command> {
     commands.extend(key_commands(id, before, after));
     if after.text != before.text {
         patch.text = Some(after.text.clone());
+    }
+    if after.shape != before.shape {
+        patch.shape = Some(after.shape.clone());
     }
     if after.video_effects != before.video_effects {
         patch.video_effects = Some(after.video_effects.clone());
@@ -1837,6 +1966,41 @@ fn packed(colour: slint::Color) -> f64 {
 fn unpacked(value: f64) -> slint::Color {
     let [r, g, b, a] = (value.clamp(0.0, f64::from(u32::MAX)) as u32).to_be_bytes();
     slint::Color::from_argb_u8(a, r, g, b)
+}
+
+/// Average a 3x3 neighbourhood from a normalised programme-monitor point.
+/// A small average is steadier than a single scaled preview pixel while still
+/// sampling the actual composited frame, not the source or an overlay.
+fn sample_rgba_3x3(
+    pixels: &[slint::Rgba8Pixel],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+) -> Option<(u8, u8, u8)> {
+    if width == 0 || height == 0 || pixels.len() < width as usize * height as usize {
+        return None;
+    }
+    let cx = (x.clamp(0.0, 1.0) * width.saturating_sub(1) as f32).round() as i32;
+    let cy = (y.clamp(0.0, 1.0) * height.saturating_sub(1) as f32).round() as i32;
+    let mut red = 0u32;
+    let mut green = 0u32;
+    let mut blue = 0u32;
+    let mut count = 0u32;
+    for py in (cy - 1).max(0)..=(cy + 1).min(height as i32 - 1) {
+        for px in (cx - 1).max(0)..=(cx + 1).min(width as i32 - 1) {
+            let pixel = pixels[py as usize * width as usize + px as usize];
+            red += u32::from(pixel.r);
+            green += u32::from(pixel.g);
+            blue += u32::from(pixel.b);
+            count += 1;
+        }
+    }
+    Some((
+        (red / count) as u8,
+        (green / count) as u8,
+        (blue / count) as u8,
+    ))
 }
 
 /// A chain's colour knobs, a row each, holding the document's colour or
@@ -2346,6 +2510,43 @@ fn label_of(id: &str) -> String {
         .join(" ")
 }
 
+/// Adds one font family to a catalogue without inventing faces. A bundled
+/// family keeps its bundled provenance; otherwise an imported copy is more
+/// useful to report than the same family also being installed system-wide.
+fn merge_font_family(
+    catalogue: &mut Vec<concat_text::FontFamilyInfo>,
+    incoming: concat_text::FontFamilyInfo,
+) {
+    use concat_text::FontOrigin;
+    if let Some(held) = catalogue
+        .iter_mut()
+        .find(|held| held.family.eq_ignore_ascii_case(&incoming.family))
+    {
+        for variant in incoming.variants {
+            if !held
+                .variants
+                .iter()
+                .any(|face| face.weight == variant.weight && face.italic == variant.italic)
+            {
+                held.variants.push(variant);
+            }
+        }
+        held.variants
+            .sort_by_key(|variant| (variant.weight, variant.italic));
+        held.monospaced |= incoming.monospaced;
+        held.serif |= incoming.serif;
+        held.sans_serif |= incoming.sans_serif;
+        held.script |= incoming.script;
+        held.variable |= incoming.variable;
+        held.spanish |= incoming.spanish;
+        if held.origin != FontOrigin::Bundled && incoming.origin == FontOrigin::Imported {
+            held.origin = FontOrigin::Imported;
+        }
+    } else {
+        catalogue.push(incoming);
+    }
+}
+
 impl Studio {
     /// A window with nothing open: the launch screen, with the recents list
     /// read off disk.
@@ -2372,6 +2573,13 @@ impl Studio {
         let languages = i18n::languages(&host.dirs);
         let recents = projects::recents(&host.dirs.config);
         let text_presets = presets::all(&host.dirs);
+        let installed_fonts = presets::installed_fonts(&host.dirs);
+        let mut installed_font_catalogue = Vec::new();
+        for (_, path) in &installed_fonts {
+            for family in concat_text::catalogue_in(std::path::Path::new(path)) {
+                merge_font_family(&mut installed_font_catalogue, family);
+            }
+        }
         let mut studio = Self {
             prefs,
             library: Default::default(),
@@ -2402,6 +2610,7 @@ impl Studio {
             hover_hush: slint::Timer::default(),
             clipboard: Vec::new(),
             monitor: crate::panes::monitor::MonitorPane::default(),
+            eyedropper: None,
             export: Default::default(),
             settings: crate::panes::settings::SettingsPane::default(),
             relink: crate::panes::relink::RelinkPane::default(),
@@ -2454,12 +2663,18 @@ impl Studio {
             sounds: crate::panes::sounds::SoundsPane::open(&host.dirs),
             source: None,
             meters: crate::meters::MeterFeed::default(),
+            audio_meter: AudioMeterState::default(),
+            color_scopes: ColorScopeState::default(),
             voiceover: crate::panes::voiceover::VoiceoverPane::default(),
             text_presets,
-            installed_fonts: presets::installed_fonts(&host.dirs),
+            installed_fonts,
+            installed_font_catalogue,
             system_fonts: Vec::new(),
+            system_font_catalogue: Vec::new(),
             fonts_published: std::cell::Cell::new(None),
             font_query: String::new(),
+            font_filter: 0,
+            font_active_family: String::new(),
             font_search_published: std::cell::Cell::new(None),
             languages,
             brush: 0,
@@ -2995,6 +3210,116 @@ impl Studio {
         self.handle(crate::panes::Msg::Monitor(
             crate::panes::monitor::MonitorMsg::Request,
         ));
+        if self.color_scopes.enabled {
+            self.request_color_scopes(false);
+        }
+    }
+
+    /// Enables the scopes and requests the processed frame currently visible.
+    pub fn color_scopes_request(&mut self) {
+        self.color_scopes.enabled = true;
+        self.request_color_scopes(true);
+    }
+
+    fn request_color_scopes(&mut self, force: bool) {
+        if self.on_start || self.session.is_none() {
+            return;
+        }
+        if self.playing && !force {
+            self.color_scopes.playback_tick = (self.color_scopes.playback_tick + 1) % 6;
+            if self.color_scopes.playback_tick != 0 {
+                return;
+            }
+        }
+        if self.color_scopes.busy {
+            self.color_scopes.wanted = true;
+            return;
+        }
+        let Some((clips, settings)) = self.preview_clips() else {
+            return;
+        };
+        let (output_width, output_height) = self.output_size();
+        let scale = (320.0 / f64::from(output_width.max(output_height))).min(1.0);
+        let width = (f64::from(output_width) * scale).round().max(2.0) as u32;
+        let height = (f64::from(output_height) * scale).round().max(2.0) as u32;
+        let time = f64::from(self.preview_time());
+        let color_space = self.project().active().video.color_space;
+        let key = ScopeKey {
+            revision: self.revision,
+            time,
+            width,
+            height,
+            color_space,
+        };
+        if !force && self.color_scopes.key == Some(key) {
+            return;
+        }
+        self.color_scopes.busy = true;
+        self.color_scopes.wanted = false;
+        self.color_scopes.job = self.color_scopes.job.wrapping_add(1);
+        let job = self.color_scopes.job;
+        let monitor = self.host.monitor.clone();
+        let spec = concat_host::preview::FrameSpec {
+            time,
+            width,
+            height,
+            moving: false,
+            proxy: false,
+            color_space,
+        };
+        crate::host::spawn_in_project(
+            move || {
+                let started = std::time::Instant::now();
+                let result = monitor.frame(clips, &settings, spec).and_then(|pixels| {
+                    concat_host::scopes::analyse_rgba(
+                        &pixels,
+                        width,
+                        height,
+                        concat_host::scopes::ScopeSignal::of(color_space),
+                    )
+                });
+                (result, started.elapsed())
+            },
+            move |studio, _, _, (result, elapsed)| {
+                if studio.color_scopes.job != job {
+                    return;
+                }
+                studio.color_scopes.busy = false;
+                match result {
+                    Ok(analysis) => {
+                        let image = |bitmap: &concat_host::scopes::ScopeBitmap| {
+                            let buffer =
+                                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                                    &bitmap.rgba,
+                                    bitmap.width,
+                                    bitmap.height,
+                                );
+                            slint::Image::from_rgba8(buffer)
+                        };
+                        studio.color_scopes.histogram = image(&analysis.histogram_image);
+                        studio.color_scopes.waveform = image(&analysis.waveform_image);
+                        studio.color_scopes.parade = image(&analysis.parade_image);
+                        studio.color_scopes.vectorscope = image(&analysis.vectorscope_image);
+                        studio.color_scopes.signal = analysis.signal.label().to_owned();
+                        studio.color_scopes.milliseconds = elapsed.as_secs_f32() * 1000.0;
+                        studio.color_scopes.clipped = analysis
+                            .clipped_high
+                            .iter()
+                            .chain(analysis.clipped_low.iter())
+                            .any(|count| *count > 0);
+                        studio.color_scopes.key = Some(key);
+                    }
+                    Err(error) => {
+                        log::warn!("colour scopes: {error}");
+                        studio.color_scopes.signal = error;
+                    }
+                }
+                if studio.color_scopes.wanted {
+                    studio.color_scopes.wanted = false;
+                    studio.request_color_scopes(false);
+                }
+            },
+        );
     }
 
     /// What the monitor draws at the playhead: the document flattened with
@@ -3862,6 +4187,7 @@ impl Studio {
                     }
                     .max(MIN_DURATION),
                     row: 0,
+                    new_track: false,
                 })
             }
             // A title: the preset's id rides where a file's media id would,
@@ -3873,6 +4199,7 @@ impl Studio {
                 start: 0.0,
                 duration: LAYER_DURATION,
                 row: 0,
+                new_track: false,
             }),
             // A figure from the Stickers page: the shape's name rides
             // where a file's media id would, and the label is what the
@@ -3884,6 +4211,7 @@ impl Studio {
                 start: 0.0,
                 duration: LAYER_DURATION,
                 row: 0,
+                new_track: false,
             }),
             // A sound from the Audio page: not in the bin yet, so its card
             // rides in `media` behind `sound:`, and the drop imports it.
@@ -3896,6 +4224,7 @@ impl Studio {
                     start: 0.0,
                     duration: (duration as f32).max(MIN_DURATION),
                     row: 0,
+                    new_track: false,
                 })
             }
             // A look dragged from the Filters page: a layer over a span.
@@ -3907,6 +4236,7 @@ impl Studio {
                 start: 0.0,
                 duration: LAYER_DURATION,
                 row: 0,
+                new_track: false,
             }),
             _ => None,
         }
@@ -3920,15 +4250,32 @@ impl Studio {
             return None;
         }
         plan.row = row.clamp(0, lanes - 1);
-        if self
-            .row_track(plan.row)
-            .is_none_or(|track| self.locked(&track.id))
-        {
+        let track = self.row_track(plan.row)?;
+        let kind = match plan.kind {
+            ClipKind::Audio => model::ClipKind::Audio,
+            ClipKind::Image => model::ClipKind::Image,
+            ClipKind::Video => model::ClipKind::Video,
+            ClipKind::Text => model::ClipKind::Text,
+            ClipKind::Shape => model::ClipKind::Shape,
+            ClipKind::Filter => model::ClipKind::Layer,
+        };
+        if self.locked(&track.id) || !track.accepts(kind) {
             return None;
         }
         plan.start = self
             .snapped(seconds.max(0.0), 8.0 * self.lanes.seconds_per_pixel, "")
             .max(0.0);
+        if plan.kind == ClipKind::Audio {
+            let end = f64::from(plan.start + plan.duration);
+            plan.new_track = self.timeline().clips.iter().any(|clip| {
+                clip.track_id == track.id
+                    && clip.start < end
+                    && clip.start + clip.duration > f64::from(plan.start)
+            });
+            if plan.new_track {
+                plan.label = format!("Nueva pista de audio · {}", plan.label);
+            }
+        }
         Some(plan)
     }
 
@@ -3955,7 +4302,11 @@ impl Studio {
             return;
         };
         if let Some(card) = plan.media.strip_prefix("sound:") {
-            self.place_card(card, Some(track_id), f64::from(plan.start));
+            self.place_card(
+                card,
+                (!plan.new_track).then_some(track_id),
+                f64::from(plan.start),
+            );
             return;
         }
         let created = if plan.kind == ClipKind::Text {
@@ -3987,9 +4338,14 @@ impl Studio {
             // Only the dragged card used to land (reported on Reddit).
             self.apply(Command::AddClipsInSequence {
                 media_ids,
-                track_id: Some(track_id),
+                track_id: (!plan.new_track).then_some(track_id),
                 start: f64::from(plan.start),
                 ripple: true,
+            })
+        } else if plan.new_track {
+            self.apply(Command::AddClipAtFirstFree {
+                media_id: plan.media.clone(),
+                start: f64::from(plan.start),
             })
         } else {
             self.apply(Command::AddClip {
@@ -4875,6 +5231,9 @@ impl Studio {
                     return;
                 };
                 let threshold = 8.0 * self.lanes.seconds_per_pixel;
+                let rows = nearest_row(lanes, row_top(lanes, anchor.row) + pixels) - anchor.row;
+                let horizontal_pixels = seconds / self.lanes.seconds_per_pixel.max(0.000_001);
+                let vertical = rows != 0 && pixels.abs() >= horizontal_pixels.abs();
                 // Every moving clip's two edges, where the pointer would
                 // put them, and the shift that lands the nearest on a target.
                 let moving: Vec<&str> = origins.iter().map(|origin| origin.clip.as_str()).collect();
@@ -4887,8 +5246,14 @@ impl Studio {
                     })
                     .flatten()
                     .collect();
-                let shift = seconds + self.snap_shift(&edges, threshold, &moving);
-                let rows = nearest_row(lanes, row_top(lanes, anchor.row) + pixels) - anchor.row;
+                // A predominantly vertical drag keeps its original time. A
+                // small horizontal hand wobble must not invoke snapping or
+                // send a layer to another temporal gap.
+                let shift = if vertical {
+                    0.0
+                } else {
+                    seconds + self.snap_shift(&edges, threshold, &moving)
+                };
                 let count = self.timeline().tracks.len() as i32;
                 let moves: Vec<ClipMove> = origins
                     .iter()
@@ -4908,11 +5273,13 @@ impl Studio {
                         })
                     })
                     .collect();
-                // One clip dropped onto another is an insertion: the struck
-                // clip and only the neighbours that no longer fit slide
-                // ahead. Groups keep the older nearest-gap rule so their
-                // shape cannot be torn apart by separate lane ripples.
-                let landed = if moves.len() == 1 {
+                // A vertical drag is exact: clear space preserves time and a
+                // single obstruction swaps lanes when that arrangement is
+                // valid. Horizontal single-clip drags keep the explicit
+                // insertion preview. Groups never search for a distant gap.
+                let landed = if vertical && moves.len() == 1 {
+                    self.timeline().resolve_vertical_move(&moves[0]).moves()
+                } else if moves.len() == 1 {
                     self.timeline().resolve_insert_move(&moves[0])
                 } else {
                     self.timeline().resolve_moves(&moves)
@@ -5218,6 +5585,10 @@ impl Studio {
                     let row = value.max(0.0) as usize;
                     clip.audio_stream = (row > 0).then(|| audio_tracks.get(row).copied()).flatten();
                 }
+                ClipField::AudioChannelRouting => {
+                    clip.audio_channel_routing =
+                        model::AudioChannelRouting::from_index(value.max(0.0) as usize);
+                }
                 ClipField::StretchX => clip.stretch_x = value.clamp(0.1, 10.0),
                 ClipField::StretchY => clip.stretch_y = value.clamp(0.1, 10.0),
                 ClipField::OffsetX => write_keyable(
@@ -5355,6 +5726,12 @@ impl Studio {
                 }
                 ClipField::StrokeWidth => text.stroke_width = value.clamp(0.0, 0.15),
                 ClipField::Shadow => text.shadow = value != 0.0,
+                ClipField::ShadowIntensity => text.shadow_intensity = value.clamp(0.0, 1.0),
+                ClipField::ShadowBlur => text.shadow_blur = value.clamp(0.0, 0.5),
+                ClipField::ShadowDistance => text.shadow_distance = value.clamp(0.0, 0.5),
+                ClipField::Glow => text.glow = value != 0.0,
+                ClipField::GlowIntensity => text.glow_intensity = value.clamp(0.0, 1.0),
+                ClipField::GlowBlur => text.glow_blur = value.clamp(0.0, 0.5),
                 ClipField::LineHeight => text.line_height = value.clamp(0.7, 2.5),
                 ClipField::Tracking => text.tracking = value.clamp(-0.05, 0.3),
                 ClipField::TextWidth => text.max_width = value.clamp(0.0, 2.0),
@@ -5522,6 +5899,9 @@ impl Studio {
         // is set in it, as a command of its own: the painter reads the
         // project's fonts, and the echo below is not the project.
         if field == ClipTextField::FontFamily {
+            self.prefs.remember_font(value);
+            self.prefs.save(&self.host.dirs);
+            self.font_search_published.set(None);
             self.ensure_font(value);
         }
         self.commit_targets = ids.clone();
@@ -5570,32 +5950,21 @@ impl Studio {
     /// and the app's installed ones, once each, in alphabetical order; then
     /// the system's, likewise, less any already listed.
     pub fn font_families(&self) -> Vec<String> {
-        let mut out = vec![concat_text::BUNDLED_FAMILY.to_owned()];
-        let mut own: Vec<String> = self
-            .installed_fonts
-            .iter()
-            .map(|(family, _)| family.clone())
-            .chain(
-                self.session
-                    .as_ref()
-                    .map(|session| session.project().fonts.clone())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|font| font.family),
-            )
-            .filter(|family| !family.is_empty())
-            .collect();
-        own.sort_by_cached_key(|family| family.to_lowercase());
-        own.dedup();
-        let mut held: std::collections::HashSet<String> = out
-            .iter()
-            .map(|family| family.to_ascii_lowercase())
-            .collect();
-        for family in own.into_iter().chain(self.system_fonts.iter().cloned()) {
-            if held.insert(family.to_ascii_lowercase()) {
-                out.push(family);
-            }
+        self.font_catalogue()
+            .into_iter()
+            .map(|family| family.family)
+            .collect()
+    }
+
+    /// All usable families with their real variants. Project fonts that
+    /// cannot currently be opened are deliberately absent here: the title
+    /// inspector already marks those missing and offers relink/import.
+    pub fn font_catalogue(&self) -> Vec<concat_text::FontFamilyInfo> {
+        let mut out = self.system_font_catalogue.clone();
+        for family in self.installed_font_catalogue.iter().cloned() {
+            merge_font_family(&mut out, family);
         }
+        out.sort_by_cached_key(|family| family.family.to_lowercase());
         out
     }
 
@@ -5611,12 +5980,38 @@ impl Studio {
             }
         }
         self.system_fonts.hash(&mut hasher);
+        self.prefs.font_favourites.hash(&mut hasher);
+        self.prefs.recent_fonts.hash(&mut hasher);
+        self.font_filter.hash(&mut hasher);
+        self.font_active_family.hash(&mut hasher);
         hasher.finish()
     }
 
-    /// The machine's families have been read; see `system_fonts`.
-    pub fn system_fonts_known(&mut self, families: Vec<String>) {
-        self.system_fonts = families;
+    /// The machine's real families and faces have been read on the worker.
+    pub fn system_fonts_known(&mut self, catalogue: Vec<concat_text::FontFamilyInfo>) {
+        self.system_fonts = catalogue
+            .iter()
+            .map(|family| family.family.clone())
+            .collect();
+        self.system_font_catalogue = catalogue;
+        self.fonts_published.set(None);
+        self.font_search_published.set(None);
+    }
+
+    pub fn font_filter_changed(&mut self, filter: i32) {
+        self.font_filter = filter.clamp(0, 7);
+        self.font_search_published.set(None);
+    }
+
+    pub fn font_family_changed(&mut self, family: &str) {
+        self.font_active_family = family.to_owned();
+        self.font_search_published.set(None);
+    }
+
+    pub fn font_favourite_toggle(&mut self, family: &str) {
+        self.prefs.toggle_font_favourite(family);
+        self.prefs.save(&self.host.dirs);
+        self.font_search_published.set(None);
     }
 
     /// Font files the user picked: each is copied to the app's own folder,
@@ -5636,6 +6031,9 @@ impl Studio {
                 continue;
             };
             let file = installed.to_string_lossy().into_owned();
+            for family in concat_text::catalogue_in(&installed) {
+                merge_font_family(&mut self.installed_font_catalogue, family);
+            }
             for family in families {
                 if !self.installed_fonts.iter().any(|(held, _)| *held == family) {
                     self.installed_fonts.push((family.clone(), file.clone()));
@@ -5676,6 +6074,63 @@ impl Studio {
         self.apply(Command::AddFont { family, path });
     }
 
+    /// Arm one programme-monitor click for the inspector colour field.
+    pub fn eyedropper_request(&mut self, field: ClipTextField) {
+        self.eyedropper = Some(field);
+    }
+
+    /// Leave sampling mode without changing the project.
+    pub fn eyedropper_cancel(&mut self) {
+        self.eyedropper = None;
+    }
+
+    fn eyedropper_colour(&self, field: ClipTextField) -> Option<slint::Color> {
+        let id = self.edit_targets().into_iter().next()?;
+        let clip = self.clip(&id)?;
+        if clip.kind == model::ClipKind::Text {
+            let text = clip.text.as_ref()?;
+            let value = match field {
+                ClipTextField::Color => &text.color,
+                ClipTextField::StrokeColor => &text.stroke_color,
+                ClipTextField::ShadowColor => &text.shadow_color,
+                ClipTextField::GlowColor => &text.glow_color,
+                ClipTextField::Background => &text.background,
+                _ => return None,
+            };
+            return Some(colour_of(value));
+        }
+        if clip.kind == model::ClipKind::Shape {
+            let shape = clip.shape.as_ref()?;
+            let value = match field {
+                ClipTextField::ShapeFill => &shape.fill,
+                ClipTextField::ShapeStroke => &shape.stroke,
+                ClipTextField::ShapeGradientColor1
+                | ClipTextField::ShapeGradientColor2
+                | ClipTextField::ShapeGradientColor3
+                | ClipTextField::ShapeGradientColor4 => {
+                    let index = match field {
+                        ClipTextField::ShapeGradientColor1 => 0,
+                        ClipTextField::ShapeGradientColor2 => 1,
+                        ClipTextField::ShapeGradientColor3 => 2,
+                        _ => 3,
+                    };
+                    &shape.gradient.as_ref()?.stops.get(index)?.color
+                }
+                _ => return None,
+            };
+            return Some(colour_of(value));
+        }
+        None
+    }
+
+    fn sample_monitor_colour(&self, field: ClipTextField, x: f32, y: f32) -> Option<slint::Color> {
+        let alpha = self.eyedropper_colour(field)?.alpha();
+        let pixels = self.monitor.image.to_rgba8()?;
+        let (red, green, blue) =
+            sample_rgba_3x3(pixels.as_slice(), pixels.width(), pixels.height(), x, y)?;
+        Some(slint::Color::from_argb_u8(alpha, red, green, blue))
+    }
+
     pub fn clip_set_colour(&mut self, field: ClipTextField, value: slint::Color) {
         let ids = self.edit_targets();
         if ids.is_empty() {
@@ -5692,6 +6147,8 @@ impl Studio {
                 match field {
                     ClipTextField::Color => text.color = hex_of(value),
                     ClipTextField::StrokeColor => text.stroke_color = hex_rgba(value),
+                    ClipTextField::ShadowColor => text.shadow_color = hex_rgba(value),
+                    ClipTextField::GlowColor => text.glow_color = hex_rgba(value),
                     ClipTextField::Background => text.background = hex_with_alpha(value),
                     _ => {}
                 }
@@ -5747,6 +6204,42 @@ impl Studio {
         self.prefs.title_style = Some(style);
         self.prefs.save(&self.host.dirs);
         self.notify(&t("textPanel.newTitlesUseThisStyle"), false);
+    }
+
+    /// Copies the selected title's appearance to every explicitly marked
+    /// subtitle cue while preserving each cue's own words and timing. The
+    /// full track update is one batch, therefore one undo/redo operation.
+    pub fn apply_title_style_to_subtitles(&mut self) {
+        let Some(base) = self
+            .edit_targets()
+            .first()
+            .and_then(|id| self.clip(id))
+            .filter(|clip| clip.kind == model::ClipKind::Text)
+            .and_then(|clip| clip.text.clone())
+        else {
+            return;
+        };
+        let commands: Vec<Command> = self
+            .timeline()
+            .clips
+            .iter()
+            .filter(|clip| concat_project::srt::is_subtitle(clip))
+            .filter_map(|clip| {
+                let mut style = base.clone();
+                style.content = clip.text.as_ref()?.content.clone();
+                Some(Command::UpdateClip {
+                    clip_id: clip.id.clone(),
+                    patch: ClipPatch {
+                        text: Some(Some(style)),
+                        ..ClipPatch::default()
+                    },
+                })
+            })
+            .collect();
+        if commands.is_empty() {
+            return;
+        }
+        self.apply(Command::Batch { commands });
     }
 
     /// The inspector's gesture is over: what differs between the echo and
@@ -6064,6 +6557,18 @@ impl Studio {
     /// of everything selected that is under the playhead. Empty stage
     /// clears the selection, as an empty lane does.
     pub fn stage_pressed(&mut self, x: f32, y: f32, additive: bool) {
+        if let Some(field) = self.eyedropper.take() {
+            if let Some(colour) = self.sample_monitor_colour(field, x, y) {
+                self.clip_set_colour(field, colour);
+                self.clip_commit();
+            } else {
+                self.notify(
+                    &tf("monitor.previewFailed", &[&"no frame available to sample"]),
+                    true,
+                );
+            }
+            return;
+        }
         if let Some(clip) = self.paint_target() {
             let point = self.stage_to_source(&clip, f64::from(x), f64::from(y));
             self.gesture = Gesture::Paint {
@@ -6877,6 +7382,311 @@ impl Studio {
     // it holds the section's Size and Strength and runs a preview of the
     // frame under the playhead, so the person can judge both - and see
     // what the whole run will cost - before committing minutes to it.
+
+    /// The exact export-mixer input for an offline loudness measurement,
+    /// plus the clips a constant normalisation gain must edit.
+    fn audio_meter_plan(
+        &self,
+        scope_index: i32,
+    ) -> Option<(
+        AudioMeterScope,
+        Vec<String>,
+        Vec<concat_media::audio::AudioClip>,
+        f64,
+        std::path::PathBuf,
+    )> {
+        let project_dir = self
+            .session
+            .as_ref()
+            .map(|session| std::path::PathBuf::from(session.path()))?;
+        if scope_index == 0 {
+            let id = self.sole_selection()?;
+            let clip = self.clip(&id)?.clone();
+            if !self.clip_has_sound(&clip) {
+                return None;
+            }
+            let mut alone = self.project().clone();
+            alone.active_mut().clips.retain(|held| held.id == clip.id);
+            let mut flattened =
+                concat_export::flatten::flatten_timeline_in(&alone, None, Some(&project_dir));
+            let mut piece = flattened.pop()?;
+            piece.start = 0.0;
+            piece.muted = false;
+            let duration = piece.duration;
+            let pieces = concat_export::audio_pieces(&piece);
+            return (!pieces.is_empty()).then_some((
+                AudioMeterScope::Clip(id.clone()),
+                vec![id],
+                pieces,
+                duration,
+                project_dir,
+            ));
+        }
+
+        let timeline = self.timeline();
+        let targets: Vec<String> = timeline
+            .clips
+            .iter()
+            .filter(|clip| {
+                self.clip_has_sound(clip)
+                    && clip.muted != Some(true)
+                    && timeline
+                        .tracks
+                        .iter()
+                        .find(|track| track.id == clip.track_id)
+                        .is_none_or(|track| !track.muted)
+            })
+            .map(|clip| clip.id.clone())
+            .collect();
+        let flattened =
+            concat_export::flatten::flatten_timeline_in(self.project(), None, Some(&project_dir));
+        let pieces: Vec<_> = flattened
+            .iter()
+            .filter(|clip| {
+                !clip.muted
+                    && (clip.kind == concat_export::ClipKind::Audio
+                        || (clip.kind == concat_export::ClipKind::Video
+                            && clip.has_audio.unwrap_or(true)))
+            })
+            .flat_map(concat_export::audio_pieces)
+            .collect();
+        (!pieces.is_empty()).then_some((
+            AudioMeterScope::Mix(timeline.id.clone()),
+            targets,
+            pieces,
+            f64::from(self.duration()),
+            project_dir,
+        ))
+    }
+
+    fn audio_meter_context_is_current(&self) -> bool {
+        match self.audio_meter.context.as_ref() {
+            Some(AudioMeterScope::Clip(id)) => self.sole_selection().as_deref() == Some(id),
+            Some(AudioMeterScope::Mix(id)) => self.timeline().id == *id,
+            None => false,
+        }
+    }
+
+    /// Starts a non-blocking analysis of a selected clip or the final mix.
+    /// The temporary AAC is produced by the same mix function export uses,
+    /// so gain rides, fades, filters, speed and overlapping tracks are in
+    /// the signal that reaches `ebur128`.
+    pub fn audio_meter_analyse(&mut self, scope_index: i32) {
+        self.start_audio_meter(scope_index, false);
+    }
+
+    fn start_audio_meter(&mut self, scope_index: i32, after_normalization: bool) {
+        if self.audio_meter.busy {
+            return;
+        }
+        let Some((context, targets, pieces, duration, project_dir)) =
+            self.audio_meter_plan(scope_index)
+        else {
+            self.notify(&t("studio.clipHasNoSound"), true);
+            return;
+        };
+        self.audio_meter.job = self.audio_meter.job.wrapping_add(1);
+        let job = self.audio_meter.job;
+        let revision = self.revision;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.audio_meter.scope_index = scope_index.clamp(0, 1);
+        self.audio_meter.context = Some(context);
+        self.audio_meter.targets = targets;
+        self.audio_meter.revision = revision;
+        self.audio_meter.busy = true;
+        self.audio_meter.progress = 0.0;
+        self.audio_meter.cancel = Some(Arc::clone(&cancel));
+        if !after_normalization {
+            self.audio_meter.before = None;
+            self.audio_meter.after = None;
+            self.audio_meter.message.clear();
+        }
+
+        let cache = project_dir.join("cache").join("audio-meter");
+        let file = cache.join(format!("meter-{job}.m4a"));
+        let epoch = crate::host::project_epoch();
+        spawn_in_project(
+            move || {
+                let result = (|| -> Result<_, String> {
+                    std::fs::create_dir_all(&cache).map_err(|error| {
+                        format!("could not create {}: {error}", cache.display())
+                    })?;
+                    let mut reporting = |value: f32| {
+                        on_ui_in_project(epoch, move |studio, _, _| {
+                            if studio.audio_meter.job == job && studio.audio_meter.busy {
+                                studio.audio_meter.progress = value * 0.55;
+                            }
+                        });
+                    };
+                    concat_media::audio::mix_to_file_with_control(
+                        &pieces,
+                        duration,
+                        &file,
+                        &cancel,
+                        &mut reporting,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let mut reporting = |value: f32| {
+                        on_ui_in_project(epoch, move |studio, _, _| {
+                            if studio.audio_meter.job == job && studio.audio_meter.busy {
+                                studio.audio_meter.progress = 0.55 + value * 0.45;
+                            }
+                        });
+                    };
+                    concat_media::audio_meter::analyse_file(&file, None, &cancel, &mut reporting)
+                        .map_err(|error| error.to_string())
+                })();
+                let _ = std::fs::remove_file(&file);
+                (job, revision, after_normalization, result)
+            },
+            |studio, _, _, (job, revision, after_normalization, result)| {
+                if studio.audio_meter.job != job {
+                    return;
+                }
+                studio.audio_meter.busy = false;
+                studio.audio_meter.progress = 0.0;
+                studio.audio_meter.cancel = None;
+                if studio.revision != revision || !studio.audio_meter_context_is_current() {
+                    studio.audio_meter.message = if i18n::current() == "es" {
+                        "La edición cambió; vuelve a analizar el audio.".to_owned()
+                    } else {
+                        "The edit changed; analyse the audio again.".to_owned()
+                    };
+                    return;
+                }
+                match result {
+                    Ok(measurement) if after_normalization => {
+                        studio.audio_meter.after = Some(measurement);
+                        let target = studio.audio_meter.target;
+                        let hit_loudness = measurement
+                            .integrated_lufs
+                            .is_some_and(|value| (value - target.integrated_lufs).abs() <= 0.5);
+                        let safe_peak = measurement
+                            .true_peak_dbtp
+                            .is_none_or(|value| value <= target.max_true_peak_dbtp + 0.1);
+                        let suffix = if hit_loudness && safe_peak {
+                            if i18n::current() == "es" {
+                                "Resultado verificado en el audio renderizado."
+                            } else {
+                                "Result verified on rendered audio."
+                            }
+                        } else if i18n::current() == "es" {
+                            "El audio renderizado no alcanzó simultáneamente los objetivos LUFS y dBTP."
+                        } else {
+                            "The rendered audio did not meet both the LUFS and dBTP targets."
+                        };
+                        if !studio.audio_meter.message.is_empty() {
+                            studio.audio_meter.message.push(' ');
+                        }
+                        studio.audio_meter.message.push_str(suffix);
+                    }
+                    Ok(measurement) => studio.audio_meter.before = Some(measurement),
+                    Err(error) if error.contains("cancelled") => {
+                        studio.audio_meter.message = if i18n::current() == "es" {
+                            "Análisis cancelado.".to_owned()
+                        } else {
+                            "Analysis cancelled.".to_owned()
+                        };
+                    }
+                    Err(error) => {
+                        studio.audio_meter.message = error.clone();
+                        studio.notify(&error, true);
+                    }
+                }
+            },
+        );
+    }
+
+    pub fn audio_meter_cancel(&mut self) {
+        if let Some(cancel) = self.audio_meter.cancel.as_ref() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn audio_meter_target(&mut self, integrated_lufs: f32, max_true_peak_dbtp: f32) {
+        self.audio_meter.target.integrated_lufs = f64::from(integrated_lufs).clamp(-70.0, -5.0);
+        self.audio_meter.target.max_true_peak_dbtp = f64::from(max_true_peak_dbtp).clamp(-9.0, 0.0);
+        self.audio_meter.after = None;
+    }
+
+    pub fn audio_meter_mode(&mut self, mode: i32) {
+        self.audio_meter.mode = if mode == 1 {
+            concat_media::audio_meter::NormalizationMode::AttenuateOnly
+        } else {
+            concat_media::audio_meter::NormalizationMode::LoudnessAndPeak
+        };
+        self.audio_meter.after = None;
+    }
+
+    /// Applies one constant gain to the analysed branches. A volume ride's
+    /// keys are multiplied too; all commands are wrapped in one Batch, so
+    /// undo restores every prior scalar/key atomically.
+    pub fn audio_meter_apply(&mut self) {
+        if self.audio_meter.busy
+            || self.audio_meter.revision != self.revision
+            || !self.audio_meter_context_is_current()
+        {
+            return;
+        }
+        let Some(before_measurement) = self.audio_meter.before else {
+            return;
+        };
+        let Some(plan) = concat_media::audio_meter::NormalizationPlan::from_measurement_with_mode(
+            before_measurement,
+            self.audio_meter.target,
+            self.audio_meter.mode,
+        ) else {
+            self.audio_meter.message = if i18n::current() == "es" {
+                "El silencio no tiene LUFS integrados que normalizar.".to_owned()
+            } else {
+                "Silence has no integrated LUFS to normalize.".to_owned()
+            };
+            return;
+        };
+        let gain = plan.linear_gain();
+        let clips: Vec<Clip> = self
+            .audio_meter
+            .targets
+            .clone()
+            .iter()
+            .filter_map(|id| self.clip(id).cloned())
+            .collect();
+        if clips.is_empty() {
+            self.audio_meter.after = Some(before_measurement);
+            return;
+        }
+        self.audio_meter.message = if plan.target_reachable {
+            format!(
+                "{:+.1} dB {}",
+                plan.applied_gain_db,
+                if i18n::current() == "es" {
+                    "aplicados."
+                } else {
+                    "applied."
+                }
+            )
+        } else {
+            format!(
+                "{:+.1} dB {}",
+                plan.applied_gain_db,
+                if i18n::current() == "es" {
+                    if plan.limited_by_mode {
+                        "aplicados; el modo solo atenuar evita amplificar."
+                    } else {
+                        "aplicados; el techo dBTP limita el objetivo LUFS."
+                    }
+                } else {
+                    if plan.limited_by_mode {
+                        "applied; attenuate-only mode prevents amplification."
+                    } else {
+                        "applied; the dBTP ceiling limits the LUFS target."
+                    }
+                }
+            )
+        };
+        self.apply(concat_project::normalize_clip_gain(&clips, gain));
+        self.start_audio_meter(self.audio_meter.scope_index, true);
+    }
 
     /// Writes one clip's sound as it plays - trimmed, at its speed, with its
     /// level, fades and effects baked in - to a WAV in the project's audio
@@ -8596,6 +9406,8 @@ impl Studio {
     /// Lets the open project go, unsaved: what `close_project` does once
     /// the save has landed, and what quitting without saving does instead.
     fn release_project(&mut self) {
+        self.audio_meter_cancel();
+        self.audio_meter = AudioMeterState::default();
         self.host.cutouts.cancel();
         self.host.stabilizers.cancel();
         self.host.enhancers.cancel();
@@ -9138,6 +9950,43 @@ impl Studio {
         );
 
         let timeline = self.timeline();
+        let mut visual = 2;
+        let mut audio = timeline
+            .tracks
+            .iter()
+            .filter(|lane| lane.role == model::TrackRole::Audio)
+            .count();
+        let mut legacy = 1;
+        let labels: std::collections::HashMap<&str, (String, i32)> = timeline
+            .tracks
+            .iter()
+            .map(|lane| {
+                let (generated, role) = match lane.role {
+                    model::TrackRole::MainVisual => ("V1".to_owned(), 1),
+                    model::TrackRole::Visual => {
+                        let label = format!("V{visual}");
+                        visual += 1;
+                        (label, 2)
+                    }
+                    model::TrackRole::Audio => {
+                        let label = format!("A{audio}");
+                        audio = audio.saturating_sub(1);
+                        (label, 3)
+                    }
+                    model::TrackRole::Legacy => {
+                        let label = format!("T{legacy}");
+                        legacy += 1;
+                        (label, 0)
+                    }
+                };
+                let shown = if lane.name.is_empty() {
+                    generated
+                } else {
+                    lane.name.clone()
+                };
+                (lane.id.as_str(), (shown, role))
+            })
+            .collect();
         let mut top = 0.0;
         sync(
             &models.tracks,
@@ -9147,8 +9996,15 @@ impl Studio {
                 .rev()
                 .map(|lane| {
                     let height = self.lane_height(lane);
+                    let (label, role) = labels
+                        .get(lane.id.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| (lane.id.clone(), 0));
                     let row = TrackData {
                         id: lane.id.as_str().into(),
+                        label: label.into(),
+                        role,
+                        sync_lock: lane.sync_lock,
                         visible: lane.visible,
                         muted: lane.muted,
                         locked: self.locked(&lane.id),
@@ -9276,6 +10132,55 @@ impl Studio {
 
         editor.set_selected_clip(self.selected());
         editor.set_selected_transition(self.selected_transition_data());
+        let meter = &self.audio_meter;
+        let reading = |value: Option<f64>| value.unwrap_or(-200.0) as f32;
+        editor.set_audio_meter_scope(meter.scope_index);
+        editor.set_audio_meter_busy(meter.busy);
+        editor.set_audio_meter_valid(
+            meter.before.is_some()
+                && meter.revision == self.revision
+                && self.audio_meter_context_is_current(),
+        );
+        editor.set_audio_meter_progress(meter.progress);
+        editor.set_audio_meter_target_lufs(meter.target.integrated_lufs as f32);
+        editor.set_audio_meter_target_dbtp(meter.target.max_true_peak_dbtp as f32);
+        editor.set_audio_meter_mode(match meter.mode {
+            concat_media::audio_meter::NormalizationMode::LoudnessAndPeak => 0,
+            concat_media::audio_meter::NormalizationMode::AttenuateOnly => 1,
+        });
+        editor.set_audio_meter_i(reading(
+            meter.before.and_then(|value| value.integrated_lufs),
+        ));
+        editor.set_audio_meter_m(reading(
+            meter.before.and_then(|value| value.max_momentary_lufs),
+        ));
+        editor.set_audio_meter_s(reading(
+            meter.before.and_then(|value| value.max_short_term_lufs),
+        ));
+        editor.set_audio_meter_lra(reading(
+            meter.before.and_then(|value| value.loudness_range_lu),
+        ));
+        editor.set_audio_meter_true_peak(reading(
+            meter.before.and_then(|value| value.true_peak_dbtp),
+        ));
+        editor.set_audio_meter_sample_peak(reading(
+            meter.before.and_then(|value| value.sample_peak_dbfs),
+        ));
+        editor.set_audio_meter_clipped(meter.before.is_some_and(|value| value.clipped()));
+        editor
+            .set_audio_meter_after_i(reading(meter.after.and_then(|value| value.integrated_lufs)));
+        editor.set_audio_meter_after_true_peak(reading(
+            meter.after.and_then(|value| value.true_peak_dbtp),
+        ));
+        editor.set_audio_meter_message(meter.message.as_str().into());
+        editor.set_scope_busy(self.color_scopes.busy);
+        editor.set_scope_histogram(self.color_scopes.histogram.clone());
+        editor.set_scope_waveform(self.color_scopes.waveform.clone());
+        editor.set_scope_parade(self.color_scopes.parade.clone());
+        editor.set_scope_vectorscope(self.color_scopes.vectorscope.clone());
+        editor.set_scope_signal(self.color_scopes.signal.as_str().into());
+        editor.set_scope_ms(self.color_scopes.milliseconds);
+        editor.set_scope_clipped(self.color_scopes.clipped);
         // The background and Fit and Fill, on their own global: the Details
         // panel, the Video panel and the phone all read it.
         self.publish_backdrop(app);
@@ -9309,26 +10214,121 @@ impl Studio {
         let searched = Some({
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (fonts, &self.font_query).hash(&mut hasher);
+            (
+                fonts,
+                &self.font_query,
+                self.font_filter,
+                &self.font_active_family,
+            )
+                .hash(&mut hasher);
             hasher.finish()
         });
         if self.fonts_published.get() != fonts || self.font_search_published.get() != searched {
             self.fonts_published.set(fonts);
             self.font_search_published.set(searched);
-            let families = self.font_families();
+            let mut catalogue = self.font_catalogue();
             let query = self.font_query.trim().to_lowercase();
-            sync(
-                &models.font_matches,
-                families
-                    .iter()
-                    .filter(|family| query.is_empty() || family.to_lowercase().contains(&query))
-                    .map(SharedString::from)
-                    .collect(),
-            );
+            if self.font_filter == 2 {
+                catalogue.sort_by_key(|family| {
+                    self.prefs
+                        .recent_fonts
+                        .iter()
+                        .position(|recent| recent.eq_ignore_ascii_case(&family.family))
+                        .unwrap_or(usize::MAX)
+                });
+            }
+            let selected_family = self
+                .sole_selection()
+                .and_then(|id| self.clip(&id))
+                .and_then(|clip| clip.text.as_ref())
+                .map(|text| text.font_family.as_str())
+                .unwrap_or(concat_text::BUNDLED_FAMILY);
+            let active_family = if self.font_active_family.is_empty() {
+                selected_family
+            } else {
+                &self.font_active_family
+            };
+            let visible: Vec<FontFamilyData> = catalogue
+                .iter()
+                .filter(|family| query.is_empty() || family.family.to_lowercase().contains(&query))
+                .filter(|family| match self.font_filter {
+                    1 => self.prefs.font_is_favourite(&family.family),
+                    2 => self
+                        .prefs
+                        .recent_fonts
+                        .iter()
+                        .any(|recent| recent.eq_ignore_ascii_case(&family.family)),
+                    3 => family.serif,
+                    4 => family.sans_serif,
+                    5 => family.monospaced,
+                    6 => family.script,
+                    7 => family.origin == concat_text::FontOrigin::Imported,
+                    _ => true,
+                })
+                .map(|family| {
+                    let styles = family
+                        .variants
+                        .iter()
+                        .take(3)
+                        .map(|variant| variant.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let category = if family.script {
+                        "Script"
+                    } else if family.monospaced {
+                        "Mono"
+                    } else if family.serif {
+                        "Serif"
+                    } else if family.sans_serif {
+                        "Sans Serif"
+                    } else {
+                        "Display"
+                    };
+                    FontFamilyData {
+                        family: family.family.as_str().into(),
+                        styles: styles.into(),
+                        favourite: self.prefs.font_is_favourite(&family.family),
+                        recent: self
+                            .prefs
+                            .recent_fonts
+                            .iter()
+                            .any(|recent| recent.eq_ignore_ascii_case(&family.family)),
+                        imported: family.origin == concat_text::FontOrigin::Imported,
+                        monospaced: family.monospaced,
+                        category: category.into(),
+                        variable: family.variable,
+                        spanish: family.spanish,
+                    }
+                })
+                .collect();
+            let variants = catalogue
+                .iter()
+                .find(|family| family.family.eq_ignore_ascii_case(active_family))
+                .map(|family| {
+                    family
+                        .variants
+                        .iter()
+                        .map(|variant| FontVariantData {
+                            family: family.family.as_str().into(),
+                            label: variant.label.as_str().into(),
+                            weight: variant.weight as i32,
+                            italic: variant.italic,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            sync(&models.font_matches, visible);
+            sync(&models.font_variants, variants);
             sync(
                 &models.font_families,
-                families.into_iter().map(SharedString::from).collect(),
+                catalogue
+                    .into_iter()
+                    .map(|family| SharedString::from(family.family))
+                    .collect(),
             );
+            let search = app.global::<FontSearch>();
+            search.set_active_family(active_family.into());
+            search.set_sample("¡Nuestra historia comienza aquí!".into());
         }
         editor.set_inspector_jump_token(self.inspector_jump.0);
         editor.set_library_audition(self.audition_of().unwrap_or("").into());
@@ -10563,6 +11563,7 @@ impl Studio {
                 .media_by_id(&clip.media_id)
                 .map_or(0, |item| item.audio_track_position(clip.audio_stream))
                 as i32,
+            audio_channel_routing: clip.audio_channel_routing.index() as i32,
             speed: clip.speed as f32,
             preserve_pitch: clip.preserve_pitch,
             flip_h: clip.flip_h,
@@ -10606,6 +11607,16 @@ impl Studio {
             stroke_hex: hex_of(stroke).into(),
             stroke_opacity: f32::from(stroke.alpha()) / 255.0,
             shadow: text.shadow,
+            shadow_color: colour_of(&text.shadow_color),
+            shadow_color_hex: text.shadow_color.as_str().into(),
+            shadow_intensity: text.shadow_intensity as f32,
+            shadow_blur: text.shadow_blur as f32,
+            shadow_distance: text.shadow_distance as f32,
+            glow: text.glow,
+            glow_color: colour_of(&text.glow_color),
+            glow_color_hex: text.glow_color.as_str().into(),
+            glow_intensity: text.glow_intensity as f32,
+            glow_blur: text.glow_blur as f32,
             plate,
             plate_hex: hex_of(plate).into(),
             plated: plate.alpha() > 0,
@@ -11400,6 +12411,13 @@ impl Studio {
                 self.merge_blocked().is_none(),
             ),
             action(
+                "compound-create",
+                "Crear clip compuesto".into(),
+                Glyph::Merge,
+                "",
+                self.selection.len() >= 2 && !locked,
+            ),
+            action(
                 "freeze",
                 "Freeze frame".into(),
                 Glyph::Frame,
@@ -11420,6 +12438,23 @@ impl Studio {
             ),
             rule(),
         ];
+        if clip.is_compound() {
+            rows.push(action(
+                "compound-open",
+                "Abrir clip compuesto".into(),
+                Glyph::Frame,
+                "",
+                true,
+            ));
+            rows.push(action(
+                "compound-decompose",
+                "Descomponer clip compuesto".into(),
+                Glyph::Split,
+                "",
+                !locked,
+            ));
+            rows.push(rule());
+        }
         // The picture sized to the frame, whole or covering it: beside the
         // inspector's two buttons, where a vertical cut is assembled clip
         // by clip.
@@ -11773,6 +12808,38 @@ impl Studio {
                 range == Some(model::ColorRange::Full),
             ));
             rows.push(rule());
+
+            rows.push(MenuItemData {
+                label: "COLOR DE ORIGEN".into(),
+                kind: MenuRow::Label,
+                ..Default::default()
+            });
+            let source = item.source_color;
+            rows.push(check(
+                "source-auto",
+                "Automático / metadata".into(),
+                "",
+                source == model::SourceColor::Auto,
+            ));
+            rows.push(check(
+                "source-rec709",
+                "Rec.709 SDR".into(),
+                "",
+                source == model::SourceColor::Rec709,
+            ));
+            rows.push(check(
+                "source-slog3-cine",
+                "Sony S-Log3 / S-Gamut3.Cine".into(),
+                "",
+                source == model::SourceColor::SonySlog3Sgamut3Cine,
+            ));
+            rows.push(check(
+                "source-slog3",
+                "Sony S-Log3 / S-Gamut3".into(),
+                "",
+                source == model::SourceColor::SonySlog3Sgamut3,
+            ));
+            rows.push(rule());
         }
         rows.push(action("remove", t("common.remove"), Glyph::Trash, true));
         rows
@@ -11791,6 +12858,10 @@ impl Studio {
             media_id: id.to_owned(),
             range,
         };
+        let source = |source| Command::SetMediaSourceColor {
+            media_id: id.to_owned(),
+            source,
+        };
         match action {
             "add" => self.place_at_playhead(&format!("media:{row}")),
             "remove" => self.handle(crate::panes::Msg::Media(
@@ -11804,6 +12875,18 @@ impl Studio {
             }
             "range-full" => {
                 self.apply(range(Some(model::ColorRange::Full)));
+            }
+            "source-auto" => {
+                self.apply(source(model::SourceColor::Auto));
+            }
+            "source-rec709" => {
+                self.apply(source(model::SourceColor::Rec709));
+            }
+            "source-slog3-cine" => {
+                self.apply(source(model::SourceColor::SonySlog3Sgamut3Cine));
+            }
+            "source-slog3" => {
+                self.apply(source(model::SourceColor::SonySlog3Sgamut3));
             }
             _ => {}
         }
@@ -12410,6 +13493,30 @@ impl Studio {
                 self.delete_clips_to_playhead(&ids, side);
             }
             "merge" => self.merge(),
+            "compound-create" => {
+                let ids = self.selection.clone();
+                if ids.len() >= 2 {
+                    self.apply(Command::CreateCompoundClip {
+                        clip_ids: ids,
+                        name: "Clip compuesto".to_owned(),
+                    });
+                    self.selection.clear();
+                }
+            }
+            "compound-open" => {
+                if let Some(timeline_id) = clip.compound_timeline_id() {
+                    self.apply(Command::SelectTimeline {
+                        timeline_id: timeline_id.to_owned(),
+                    });
+                    self.selection.clear();
+                }
+            }
+            "compound-decompose" => {
+                self.apply(Command::DecomposeCompoundClip {
+                    clip_id: id.to_owned(),
+                });
+                self.selection.clear();
+            }
             // On the clip that was right-clicked, which becomes the
             // selection, as Enhance's row makes it.
             "fit" | "fill" => {
@@ -12470,7 +13577,7 @@ impl Studio {
         let Some(clip) = self.clip(id).cloned() else {
             return;
         };
-        if clip.kind != model::ClipKind::Text || self.locked(&clip.track_id) {
+        if !accepts_text_motion(clip.kind) || self.locked(&clip.track_id) {
             return;
         }
         let Some((mut style, final_y, font)) = self
@@ -12651,14 +13758,7 @@ impl Studio {
         let Some(clip) = self.clip(id).cloned() else {
             return;
         };
-        if !matches!(
-            clip.kind,
-            model::ClipKind::Video
-                | model::ClipKind::Image
-                | model::ClipKind::Text
-                | model::ClipKind::Shape
-        ) || self.locked(&clip.track_id)
-        {
+        if clip.kind != model::ClipKind::Text || self.locked(&clip.track_id) {
             return;
         }
 
@@ -13281,10 +14381,55 @@ pub(crate) fn audio_specs(clips: &[concat_export::ExportClip]) -> Vec<ClipSpec> 
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, Footprint, Studio, adjust_key_names, chain_colours, chain_rows, custom_frame,
-        custom_rate, fps_of, grading_rows, home_folder, key_commands, packed, place_in, shown,
-        spanish_effect_text, wheel_partners, write_keyable,
+        Command, Footprint, Studio, accepts_text_motion, adjust_key_names, chain_colours,
+        chain_rows, custom_frame, custom_rate, fps_of, grading_rows, home_folder, key_commands,
+        packed, place_in, sample_rgba_3x3, shown, spanish_effect_text, wheel_partners,
+        write_keyable,
     };
+
+    #[test]
+    fn eyedropper_averages_the_composited_neighbourhood() {
+        let pixels = vec![
+            slint::Rgba8Pixel {
+                r: 9,
+                g: 18,
+                b: 27,
+                a: 255
+            };
+            9
+        ];
+        assert_eq!(sample_rgba_3x3(&pixels, 3, 3, 0.5, 0.5), Some((9, 18, 27)));
+    }
+
+    #[test]
+    fn eyedropper_clamps_frame_edges_without_reading_outside() {
+        let pixels = [slint::Rgba8Pixel {
+            r: 240,
+            g: 120,
+            b: 60,
+            a: 255,
+        }];
+        assert_eq!(
+            sample_rgba_3x3(&pixels, 1, 1, 4.0, -2.0),
+            Some((240, 120, 60))
+        );
+        assert_eq!(sample_rgba_3x3(&[], 0, 0, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn text_motion_cards_accept_only_text_clips() {
+        use concat_project::model::ClipKind;
+        assert!(accepts_text_motion(ClipKind::Text));
+        for kind in [
+            ClipKind::Video,
+            ClipKind::Audio,
+            ClipKind::Image,
+            ClipKind::Layer,
+            ClipKind::Shape,
+        ] {
+            assert!(!accepts_text_motion(kind), "{kind:?} must remain untouched");
+        }
+    }
 
     #[test]
     fn bundled_effect_controls_have_spanish_inspector_words() {
@@ -13846,5 +14991,120 @@ mod tests {
                 "one undo puts {id} back"
             );
         }
+    }
+
+    /// The Fill header's Reset button writes several inspector fields on the
+    /// echo and commits them together.  `clip_commands` is that exact commit
+    /// boundary: no matter how many paint parameters changed, the editor must
+    /// receive one batch and one undo must restore the complete prior style.
+    #[test]
+    fn shape_fill_reset_is_one_atomic_undo_step() {
+        use concat_project::Editor;
+        use concat_project::model::{
+            ShapeGradient, ShapeGradientKind, ShapeGradientStop, ShapeKind, ShapeStyle,
+        };
+
+        let mut editor = Editor::new();
+        let clip_id = editor
+            .apply(Command::AddShapeClip {
+                above: true,
+                track_id: None,
+                start: 1.0,
+                style: Some(ShapeStyle {
+                    kind: ShapeKind::Arrow,
+                    size: 0.82,
+                    fill: "#112233cc".to_owned(),
+                    stroke: "#fedcba99".to_owned(),
+                    stroke_width: 0.19,
+                    gradient: Some(ShapeGradient {
+                        kind: ShapeGradientKind::Radial,
+                        stops: vec![
+                            ShapeGradientStop {
+                                position: 0.0,
+                                color: "#ff0000ff".to_owned(),
+                            },
+                            ShapeGradientStop {
+                                position: 0.37,
+                                color: "#00ff00aa".to_owned(),
+                            },
+                            ShapeGradientStop {
+                                position: 1.0,
+                                color: "#0000ffff".to_owned(),
+                            },
+                        ],
+                        angle: 73.0,
+                        center_x: 0.21,
+                        center_y: 0.74,
+                        radius: 0.93,
+                    }),
+                }),
+                duration: Some(2.5),
+                name: "Reset fixture".to_owned(),
+            })
+            .expect("adds the custom shape")
+            .created_id
+            .expect("with an id");
+        editor.end_gesture();
+
+        let before = editor
+            .project()
+            .active()
+            .clip(&clip_id)
+            .expect("shape exists")
+            .clone();
+        let mut after = before.clone();
+        let shape = after.shape.as_mut().expect("shape style");
+        // These are the defaults written by the Fill ResetButton.  The kind
+        // is deliberately preserved: resetting paint must not turn an arrow
+        // into a square.
+        shape.gradient = None;
+        shape.fill = "#ffffffff".to_owned();
+        shape.stroke = "#00000000".to_owned();
+        shape.stroke_width = 0.012;
+        shape.size = 0.35;
+
+        let commands = super::clip_commands(&clip_id, &before, &after);
+        assert!(!commands.is_empty(), "the reset has a real project edit");
+        editor
+            .apply(Command::Batch { commands })
+            .expect("the reset batch applies");
+
+        let reset = editor
+            .project()
+            .active()
+            .clip(&clip_id)
+            .expect("shape remains")
+            .shape
+            .as_ref()
+            .expect("style remains");
+        assert_eq!(reset.kind, ShapeKind::Arrow, "the figure is not reset");
+        assert_eq!(reset.fill, "#ffffffff");
+        assert_eq!(reset.stroke, "#00000000");
+        assert_eq!(reset.stroke_width, 0.012);
+        assert_eq!(reset.size, 0.35);
+        assert!(reset.gradient.is_none());
+
+        assert!(editor.undo(), "one undo restores the complete paint state");
+        assert_eq!(
+            editor.project().active().clip(&clip_id),
+            Some(&before),
+            "every former fill parameter returns together"
+        );
+        assert!(editor.redo(), "the same atomic reset can be redone");
+        assert_eq!(
+            editor.project().active().clip(&clip_id),
+            Some(&after),
+            "redo reapplies the whole reset"
+        );
+
+        let document = editor.to_document(&concat_project::DocumentSettings {
+            name: "Atomic reset".to_owned(),
+            width: 1920,
+            height: 1080,
+            rate_num: 30,
+            rate_den: 1,
+        });
+        let reopened = Editor::from_document(&document).expect("the reset project reopens");
+        assert_eq!(reopened.project(), editor.project());
     }
 }

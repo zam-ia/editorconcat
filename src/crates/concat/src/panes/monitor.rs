@@ -206,7 +206,7 @@ impl MonitorPane {
         self.quality
             .get(&project.active_timeline_id)
             .copied()
-            .unwrap_or(1)
+            .unwrap_or_else(|| concat_media::performance::Profile::current().preview_quality())
     }
 
     /// The frame's size at a quality tier: the output scaled, rounded to
@@ -247,7 +247,10 @@ impl MonitorPane {
             // With proxies off in Settings it plays the files at every
             // quality, a proxy left from before included.
             proxy: studio.prefs.proxies
-                && (studio.playing || studio.source.as_ref().is_some_and(|source| source.playing))
+                && (studio.playing
+                    || studio.source.as_ref().is_some_and(|source| source.playing)
+                    || concat_media::performance::Profile::current()
+                        == concat_media::performance::Profile::UltraLite)
                 && quality > 0,
             color_space: studio.project().active().video.color_space,
         };
@@ -286,7 +289,11 @@ impl MonitorPane {
                     } else {
                         2
                     };
-                    spawn_detached(move || monitor.prefetch(clips, &settings, spec, ahead));
+                    let ahead =
+                        concat_media::performance::Profile::current().prefetch(ahead, spec.moving);
+                    if ahead > 0 {
+                        spawn_detached(move || monitor.prefetch(clips, &settings, spec, ahead));
+                    }
                 }
                 frame
             },

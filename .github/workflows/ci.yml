@@ -301,11 +301,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          & "$env:ProgramFiles\Git\bin\bash.exe" scripts/ci/fetch.sh onnxruntime-win-x64 onnxruntime.zip
+          # Microsoft no longer publishes the 1.28.0 native ZIP at the URL
+          # previously pinned here. Its official NuGet package contains the
+          # same native Windows DLL/import library and remains available.
+          & "$env:ProgramFiles\Git\bin\bash.exe" scripts/ci/fetch.sh onnxruntime-nuget onnxruntime-nuget.zip
           if ($LASTEXITCODE -ne 0) { throw "the ONNX Runtime download failed" }
-          Expand-Archive onnxruntime.zip -DestinationPath .
-          $lib = "$PWD\onnxruntime-win-x64-$env:ORT_VERSION\lib"
+          Expand-Archive onnxruntime-nuget.zip -DestinationPath onnxruntime-nuget
+          $lib = "$PWD\onnxruntime-nuget\runtimes\win-x64\native"
           if (-not (Test-Path "$lib\onnxruntime.lib")) { throw "$lib\onnxruntime.lib is not there" }
+          if (-not (Test-Path "$lib\onnxruntime.dll")) { throw "$lib\onnxruntime.dll is not there" }
           "ORT_LIB_LOCATION=$lib" | Out-File -FilePath $env:GITHUB_ENV -Append
           "ORT_PREFER_DYNAMIC_LINK=1" | Out-File -FilePath $env:GITHUB_ENV -Append
           $lib | Out-File -FilePath $env:GITHUB_PATH -Append
@@ -352,19 +356,62 @@ jobs:
         timeout-minutes: 45
         working-directory: src
 
+      # Produce the branch acceptance artifact before the complete Windows
+      # test build. The latter is intentionally exhaustive and can take many
+      # hours on a cold hosted runner; it must continue, but it should not
+      # prevent manual GUI acceptance of the already compiled candidate.
+      - name: Test the P4.4 caption layout in isolation
+        if: ${{ runner.os == 'Windows' && (github.ref_name == 'feature/concat-p4-4-windows-release-acceptance' || github.head_ref == 'feature/concat-p4-4-windows-release-acceptance') }}
+        working-directory: src
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustc --edition 2024 --test crates/concat/src/panes/captions/layout.rs -o caption-layout-tests.exe
+          .\caption-layout-tests.exe
+      - name: Build the P4.4 Windows candidate
+        if: ${{ runner.os == 'Windows' && (github.ref_name == 'feature/concat-p4-4-windows-release-acceptance' || github.head_ref == 'feature/concat-p4-4-windows-release-acceptance') }}
+        timeout-minutes: 60
+        working-directory: src
+        shell: bash
+        run: cargo build --profile quick -p concat -j1
+      - name: Stage the P4.4 Windows candidate
+        if: ${{ runner.os == 'Windows' && (github.ref_name == 'feature/concat-p4-4-windows-release-acceptance' || github.head_ref == 'feature/concat-p4-4-windows-release-acceptance') }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $PWD "p4-4-windows-candidate"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item "src\target\quick\concat.exe" $stage
+          Copy-Item "$env:FFMPEG_DIR\bin\*.dll" $stage
+          Copy-Item "$env:ORT_LIB_LOCATION\*.dll" $stage
+          Copy-Item "sherpa-dlls\*.dll" $stage
+          Get-FileHash "$stage\concat.exe" -Algorithm SHA256 |
+            Select-Object Algorithm, Hash, Path |
+            Format-List |
+            Out-File "$stage\SHA256.txt" -Encoding ascii
+          & "$stage\concat.exe" --version
+      - name: Keep the P4.4 Windows candidate
+        if: ${{ runner.os == 'Windows' && (github.ref_name == 'feature/concat-p4-4-windows-release-acceptance' || github.head_ref == 'feature/concat-p4-4-windows-release-acceptance') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: concat-p4-4-windows-candidate
+          path: p4-4-windows-candidate
+          if-no-files-found: error
+
       # Windows: compile, then run, then the one scenario that has hung
       # here on its own. Each step has its own timeout, so a red run says
       # whether the compile was slow, a test failed, or a test hung, and a
       # test that hangs is killed by nextest after its slow-timeout and
-      # reported by name (src/.config/nextest.toml). Two compile jobs: the
-      # runner has the memory for two, and one took most of an hour.
+      # reported by name (src/.config/nextest.toml). P4.4 deliberately uses
+      # one compile job so the Windows acceptance run has a bounded memory
+      # profile matching the release gate.
       - name: Build the tests (Windows)
         id: build-tests
         if: runner.os == 'Windows'
         timeout-minutes: 60
         working-directory: src
         shell: bash
-        run: cargo nextest run --workspace --no-run --build-jobs 2
+        run: cargo nextest run --workspace --no-run --build-jobs 1
       - name: Run the tests (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 30
@@ -372,7 +419,7 @@ jobs:
         shell: bash
         run: |
           status=0
-          cargo nextest run --workspace --build-jobs 2 --profile ci \
+          cargo nextest run --workspace --build-jobs 1 --profile ci \
             -E 'not test(=every_edit_still_exports)' 2>&1 | tee nextest-workspace.log || status=$?
           mv target/nextest/ci/junit.xml target/nextest/ci/junit-workspace.xml 2>/dev/null || true
           exit "$status"
@@ -388,7 +435,7 @@ jobs:
         shell: bash
         run: |
           status=0
-          cargo nextest run -p concat-host --test export --build-jobs 2 --profile ci --no-capture \
+          cargo nextest run -p concat-host --test export --build-jobs 1 --profile ci --no-capture \
             -E 'test(=every_edit_still_exports)' 2>&1 | tee nextest-every-edit.log || status=$?
           mv target/nextest/ci/junit.xml target/nextest/ci/junit-every-edit.xml 2>/dev/null || true
           exit "$status"

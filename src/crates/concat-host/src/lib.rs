@@ -21,6 +21,7 @@
 
 pub mod brush;
 pub mod cards;
+pub mod cloud;
 pub mod consolidate;
 pub mod crash;
 pub mod cutout;
@@ -40,6 +41,7 @@ pub mod projects;
 pub mod proxy;
 pub mod record;
 pub mod reverse;
+pub mod scopes;
 pub mod session;
 pub mod sounds;
 pub mod stabilize;

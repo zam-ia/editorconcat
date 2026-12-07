@@ -31,7 +31,7 @@ pub mod srt;
 
 pub use commands::{
     Command, CommandError, Outcome, PlayheadSide, consolidation_clips, delete_to_playhead,
-    why_not_merge,
+    normalize_clip_gain, why_not_merge,
 };
 pub use doc::{DOCUMENT_VERSION, DocumentSettings, document_version, from_document, to_document};
 pub use editor::{Editor, RetiredFields};
@@ -47,7 +47,8 @@ mod tests {
     use crate::doc::DocumentSettings;
     use crate::editor::Editor;
     use crate::model::{
-        AudioTrack, ClipKind, MediaItem, MediaKind, MediaOrigin, Project, TextStyle,
+        AudioChannelRouting, AudioTrack, ClipKind, MediaItem, MediaKind, MediaOrigin, Project,
+        SourceColor, TextStyle, TrackRole,
     };
 
     fn media(path: &str, duration: f64, has_audio: bool) -> Command {
@@ -643,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn a_move_onto_a_clip_lands_in_the_nearest_gap_beside_it() {
+    fn an_unplanned_move_onto_a_clip_is_refused_instead_of_relocated() {
         let (mut editor, media_id, _first) = fixture();
         let video = editor.project().active().tracks[0].id.clone();
         let later = lane(&mut editor, &media_id, &video, &[20.0]);
@@ -652,7 +653,7 @@ mod tests {
         editor
             .apply(move_to(&later[0], 5.0, &video))
             .expect("moves");
-        assert_eq!(start_of(&editor, &later[0]), 10.0);
+        assert_eq!(start_of(&editor, &later[0]), 20.0);
     }
 
     #[test]
@@ -695,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_too_small_for_the_clip_is_passed_over() {
+    fn a_gap_too_small_for_the_clip_is_refused_instead_of_passed_over() {
         let (mut editor, media_id, _first) = fixture();
         let video = editor.project().active().tracks[0].id.clone();
         // [0, 10) and [15, 25): the five-second gap cannot hold ten.
@@ -703,24 +704,96 @@ mod tests {
         editor
             .apply(move_to(&more[1], 11.0, &video))
             .expect("moves");
-        assert_eq!(start_of(&editor, &more[1]), 25.0);
+        assert_eq!(start_of(&editor, &more[1]), 40.0);
     }
 
     #[test]
-    fn a_move_onto_another_lane_avoids_what_is_there() {
+    fn a_vertical_move_swaps_two_simultaneous_layers_without_changing_time() {
         let (mut editor, media_id, _first) = fixture();
         let tracks = editor.project().active().tracks.clone();
         let above = lane(&mut editor, &media_id, &tracks[1].id, &[0.0]);
-        editor
-            .apply(move_to(&above[0], 3.0, &tracks[0].id))
-            .expect("moves");
-        let clip = editor.project().active().clip(&above[0]).expect("there");
-        assert_eq!(clip.track_id, tracks[0].id);
-        assert_eq!(clip.start, 10.0);
+        let below = editor.project().active().clips[0].id.clone();
+        let moves = editor
+            .project()
+            .active()
+            .resolve_vertical_move(&ClipMove {
+                clip_id: above[0].clone(),
+                start: 0.0,
+                track_id: tracks[0].id.clone(),
+            })
+            .moves()
+            .expect("the layers can swap");
+        editor.apply(Command::MoveClips { moves }).expect("moves");
+        let timeline = editor.project().active();
+        let upper = timeline.clip(&above[0]).expect("upper");
+        let lower = timeline.clip(&below).expect("lower");
+        assert_eq!(upper.track_id, tracks[0].id);
+        assert_eq!(lower.track_id, tracks[1].id);
+        assert_eq!(upper.start, 0.0);
+        assert_eq!(lower.start, 0.0);
+
+        editor.undo();
+        let timeline = editor.project().active();
+        assert_eq!(
+            timeline.clip(&above[0]).expect("upper").track_id,
+            tracks[1].id
+        );
+        assert_eq!(timeline.clip(&below).expect("lower").track_id, tracks[0].id);
+        editor.redo();
+        let timeline = editor.project().active();
+        assert_eq!(
+            timeline.clip(&above[0]).expect("upper").track_id,
+            tracks[0].id
+        );
+        assert_eq!(timeline.clip(&below).expect("lower").track_id, tracks[1].id);
     }
 
     #[test]
-    fn a_group_keeps_its_shape_and_moves_as_one() {
+    fn a_vertical_move_to_an_empty_lane_preserves_time_exactly() {
+        let (mut editor, media_id, _first) = fixture();
+        let tracks = editor.project().active().tracks.clone();
+        let above = lane(&mut editor, &media_id, &tracks[1].id, &[12.0]);
+        let moves = editor
+            .project()
+            .active()
+            .resolve_vertical_move(&ClipMove {
+                clip_id: above[0].clone(),
+                start: 12.0,
+                track_id: tracks[2].id.clone(),
+            })
+            .moves()
+            .expect("empty lane");
+        editor.apply(Command::MoveClips { moves }).expect("moves");
+        let clip = editor.project().active().clip(&above[0]).expect("there");
+        assert_eq!(clip.track_id, tracks[2].id);
+        assert_eq!(clip.start, 12.0);
+    }
+
+    #[test]
+    fn a_vertical_move_covering_two_destination_clips_is_invalid() {
+        let (mut editor, media_id, _first) = fixture();
+        let tracks = editor.project().active().tracks.clone();
+        let moving = lane(&mut editor, &media_id, &tracks[1].id, &[0.0]);
+        editor
+            .apply(trim(&moving[0], TrimEdge::End, 15.0, false))
+            .expect("lengthens");
+        let _second = lane(&mut editor, &media_id, &tracks[0].id, &[15.0]);
+        assert!(
+            editor
+                .project()
+                .active()
+                .resolve_vertical_move(&ClipMove {
+                    clip_id: moving[0].clone(),
+                    start: 0.0,
+                    track_id: tracks[0].id.clone(),
+                })
+                .moves()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_group_collision_is_refused_instead_of_shifted_to_a_distant_gap() {
         let (mut editor, media_id, _first) = fixture();
         let tracks = editor.project().active().tracks.clone();
         let a = lane(&mut editor, &media_id, &tracks[1].id, &[20.0]);
@@ -743,8 +816,8 @@ mod tests {
                 ],
             })
             .expect("moves");
-        assert_eq!(start_of(&editor, &a[0]), 10.0);
-        assert_eq!(start_of(&editor, &b[0]), 15.0);
+        assert_eq!(start_of(&editor, &a[0]), 20.0);
+        assert_eq!(start_of(&editor, &b[0]), 25.0);
     }
 
     #[test]
@@ -2816,6 +2889,66 @@ mod tests {
     }
 
     #[test]
+    fn audio_channel_routing_is_undoable_and_survives_a_document_round_trip() {
+        let (mut editor, _, clip_id) = fixture();
+        assert_eq!(
+            editor
+                .project()
+                .active()
+                .clip(&clip_id)
+                .unwrap()
+                .audio_channel_routing,
+            AudioChannelRouting::Original
+        );
+        editor
+            .apply(Command::UpdateClip {
+                clip_id: clip_id.clone(),
+                patch: ClipPatch {
+                    audio_channel_routing: Some(AudioChannelRouting::LeftToBoth),
+                    ..Default::default()
+                },
+            })
+            .expect("routes");
+        assert_eq!(
+            editor
+                .project()
+                .active()
+                .clip(&clip_id)
+                .unwrap()
+                .audio_channel_routing,
+            AudioChannelRouting::LeftToBoth
+        );
+        assert!(editor.undo());
+        assert_eq!(
+            editor
+                .project()
+                .active()
+                .clip(&clip_id)
+                .unwrap()
+                .audio_channel_routing,
+            AudioChannelRouting::Original
+        );
+        assert!(editor.redo());
+
+        let saved = crate::doc::to_document(&settings(), editor.project());
+        let loaded = crate::doc::from_document(&saved).expect("loads");
+        assert_eq!(
+            loaded
+                .active()
+                .clip(&clip_id)
+                .unwrap()
+                .audio_channel_routing,
+            AudioChannelRouting::LeftToBoth
+        );
+        assert!(
+            !serde_json::to_string(&Project::default())
+                .expect("serializes")
+                .contains("audioChannelRouting"),
+            "old/default projects must not gain a semantic change"
+        );
+    }
+
+    #[test]
     fn timelines_add_switch_and_delete_with_a_floor_of_one() {
         let mut editor = Editor::new();
         let second = editor
@@ -4796,6 +4929,7 @@ mod tests {
             placeholder: false,
             color_range: None,
             color_space: Default::default(),
+            source_color: Default::default(),
             origin: None,
             extra: Default::default(),
         });
@@ -4835,6 +4969,7 @@ mod tests {
             placeholder: false,
             color_range: None,
             color_space: Default::default(),
+            source_color: Default::default(),
             origin: None,
             extra: Default::default(),
         });
@@ -5205,5 +5340,354 @@ mod tests {
         assert!(
             crate::delete_to_playhead(timeline, &gone, 5.0, PlayheadSide::Left, false).is_none()
         );
+    }
+
+    /// P1 contract: production's normalization command is one undo step,
+    /// scales scalar/automated gain together, redoes exactly and survives
+    /// the unchanged 0.2.x document writer/reader.
+    #[test]
+    fn audio_normalization_is_one_atomic_undo_step_and_persists() {
+        use crate::model::{KeyEase, KeyProperty};
+        let (mut editor, _media_id, clip_id) = fixture();
+        for (at, value) in [(0.0, 0.25), (2.0, 0.5)] {
+            editor
+                .apply(Command::SetClipKey {
+                    clip_id: clip_id.clone(),
+                    property: KeyProperty::Volume,
+                    at,
+                    value,
+                    ease: KeyEase::LINEAR,
+                })
+                .expect("sets volume automation");
+        }
+        editor.end_gesture();
+        let before = editor
+            .project()
+            .active()
+            .clip(&clip_id)
+            .expect("clip")
+            .clone();
+        editor
+            .apply(crate::normalize_clip_gain(
+                std::slice::from_ref(&before),
+                2.0,
+            ))
+            .expect("normalizes atomically");
+        let normalized = editor
+            .project()
+            .active()
+            .clip(&clip_id)
+            .expect("normalized clip")
+            .clone();
+        assert_eq!(normalized.volume, before.volume * 2.0);
+        assert_eq!(
+            normalized
+                .keys_on(KeyProperty::Volume)
+                .map(|key| key.value)
+                .collect::<Vec<_>>(),
+            vec![0.5, 1.0]
+        );
+
+        assert!(editor.undo(), "one undo restores the complete ride");
+        assert_eq!(editor.project().active().clip(&clip_id), Some(&before));
+        assert!(editor.redo(), "one redo reapplies the complete ride");
+        assert_eq!(editor.project().active().clip(&clip_id), Some(&normalized));
+
+        let document = editor.to_document(&settings());
+        let reopened = Editor::from_document(&document).expect("reopens project");
+        assert_eq!(
+            reopened.project().active().clip(&clip_id),
+            Some(&normalized)
+        );
+    }
+
+    #[test]
+    fn source_colour_interpretation_is_undoable_and_persists() {
+        let mut editor = Editor::new();
+        let media_id = editor
+            .apply(media("/sony-slog3.mp4", 4.0, true))
+            .expect("imports")
+            .created_id
+            .expect("media id");
+        assert_eq!(
+            editor
+                .project()
+                .media_by_id(&media_id)
+                .unwrap()
+                .source_color,
+            SourceColor::Auto
+        );
+
+        editor
+            .apply(Command::SetMediaSourceColor {
+                media_id: media_id.clone(),
+                source: SourceColor::SonySlog3Sgamut3Cine,
+            })
+            .expect("sets source interpretation");
+        assert!(editor.undo());
+        assert_eq!(
+            editor
+                .project()
+                .media_by_id(&media_id)
+                .unwrap()
+                .source_color,
+            SourceColor::Auto
+        );
+        assert!(editor.redo());
+
+        let document = editor.to_document(&settings());
+        let reopened = Editor::from_document(&document).expect("reopens");
+        assert_eq!(
+            reopened
+                .project()
+                .media_by_id(&media_id)
+                .unwrap()
+                .source_color,
+            SourceColor::SonySlog3Sgamut3Cine
+        );
+    }
+
+    #[test]
+    fn new_timelines_expose_audio_spine_and_overlay_roles_without_a_track_limit() {
+        let mut editor = Editor::new();
+        assert_eq!(editor.project().active().tracks[0].role, TrackRole::Audio);
+        assert_eq!(
+            editor.project().active().tracks[1].role,
+            TrackRole::MainVisual
+        );
+        assert_eq!(editor.project().active().tracks[2].role, TrackRole::Visual);
+
+        for _ in 0..20 {
+            editor
+                .apply(Command::AddTrack { bottom: false })
+                .expect("adds visual track");
+            editor
+                .apply(Command::AddTrack { bottom: true })
+                .expect("adds audio track");
+        }
+        let timeline = editor.project().active();
+        assert_eq!(
+            timeline
+                .tracks
+                .iter()
+                .filter(|t| t.role == TrackRole::Visual)
+                .count(),
+            22
+        );
+        assert_eq!(
+            timeline
+                .tracks
+                .iter()
+                .filter(|t| t.role == TrackRole::Audio)
+                .count(),
+            21
+        );
+    }
+
+    #[test]
+    fn an_unambiguous_legacy_stack_reopens_as_a1_v1_and_visual_overlays() {
+        let legacy = json!({
+            "name": "Old edit",
+            "version": 1,
+            "video": { "width": 1080, "height": 1920, "rateNum": 30, "rateDen": 1 },
+            "media": [
+                { "id": "ma", "path": "/voice.wav", "name": "voice.wav",
+                  "kind": "audio", "duration": 10.0, "hasAudio": true },
+                { "id": "mv", "path": "/picture.mp4", "name": "picture.mp4",
+                  "kind": "video", "duration": 10.0, "hasAudio": true }
+            ],
+            "tracks": [
+                { "id": "T1", "visible": true, "muted": false },
+                { "id": "T2", "visible": true, "muted": false },
+                { "id": "T3", "visible": true, "muted": false },
+                { "id": "T4", "visible": true, "muted": false }
+            ],
+            "clips": [
+                { "id": "ca", "trackId": "T1", "kind": "audio", "mediaId": "ma",
+                  "start": 0.0, "duration": 10.0 },
+                { "id": "cv", "trackId": "T2", "kind": "video", "mediaId": "mv",
+                  "start": 0.0, "duration": 10.0 },
+                { "id": "co", "trackId": "T3", "kind": "video", "mediaId": "mv",
+                  "start": 2.0, "duration": 2.0 }
+            ]
+        });
+        let editor = Editor::from_document(&legacy).expect("legacy project opens");
+        let tracks = &editor.project().active().tracks;
+        assert_eq!(
+            tracks.iter().map(|track| track.role).collect::<Vec<_>>(),
+            vec![
+                TrackRole::Audio,
+                TrackRole::MainVisual,
+                TrackRole::Visual,
+                TrackRole::Visual,
+            ]
+        );
+        assert!(!tracks[0].sync_lock && !tracks[1].sync_lock);
+        assert!(tracks[2].sync_lock && tracks[3].sync_lock);
+
+        let saved = editor.to_document(&settings());
+        assert_eq!(saved["timelines"][0]["tracks"][0]["role"], "audio");
+        assert_eq!(saved["timelines"][0]["tracks"][1]["role"], "mainVisual");
+    }
+
+    #[test]
+    fn overlapping_sounds_open_a2_through_a6_and_visual_tracks_refuse_audio() {
+        let mut editor = Editor::new();
+        let Command::AddMedia { mut item } = media("/music.wav", 10.0, true) else {
+            unreachable!()
+        };
+        item.kind = MediaKind::Audio;
+        item.width = None;
+        item.height = None;
+        item.video_codec = None;
+        let media_id = editor
+            .apply(Command::AddMedia { item })
+            .expect("adds sound")
+            .created_id
+            .expect("media id");
+        let first = editor
+            .apply(Command::AddClipAtFirstFree {
+                media_id: media_id.clone(),
+                start: 0.0,
+            })
+            .expect("adds A1")
+            .created_id
+            .expect("clip id");
+        let main_visual = editor.project().active().tracks[1].id.clone();
+        assert!(matches!(
+            editor.apply(Command::AddClip {
+                media_id: media_id.clone(),
+                track_id: main_visual,
+                start: 0.0,
+                ripple: false,
+            }),
+            Err(crate::CommandError::IncompatibleTrack)
+        ));
+
+        let mut layered = vec![first.clone()];
+        for lane in 2..=6 {
+            layered.push(
+                editor
+                    .apply(Command::AddClipAtFirstFree {
+                        media_id: media_id.clone(),
+                        start: 0.0,
+                    })
+                    .unwrap_or_else(|_| panic!("opens A{lane}"))
+                    .created_id
+                    .expect("clip id"),
+            );
+        }
+        let timeline = editor.project().active();
+        let audio_tracks: Vec<_> = timeline
+            .tracks
+            .iter()
+            .filter(|track| track.role == TrackRole::Audio)
+            .collect();
+        assert_eq!(audio_tracks.len(), 6);
+        let used: std::collections::HashSet<&str> = layered
+            .iter()
+            .map(|id| timeline.clip(id).unwrap().track_id.as_str())
+            .collect();
+        assert_eq!(used.len(), 6, "every overlapping sound gets its own A lane");
+        assert_eq!(
+            timeline.clip(&layered[5]).unwrap().track_id,
+            audio_tracks[0].id
+        );
+        assert_eq!(timeline.clip(&first).unwrap().track_id, audio_tracks[5].id);
+    }
+
+    #[test]
+    fn compound_clip_round_trips_edits_and_decomposes_atomically() {
+        let (mut editor, media_id, first) = fixture();
+        let overlay_track = editor.project().active().tracks[2].id.clone();
+        let second = editor
+            .apply(Command::AddClip {
+                media_id,
+                track_id: overlay_track,
+                start: 2.0,
+                ripple: false,
+            })
+            .expect("adds overlay")
+            .created_id
+            .expect("clip id");
+        let parent_id = editor.project().active_timeline_id.clone();
+        let compound_id = editor
+            .apply(Command::CreateCompoundClip {
+                clip_ids: vec![first, second],
+                name: "Ceremonia".to_owned(),
+            })
+            .expect("creates compound")
+            .created_id
+            .expect("compound id");
+        let internal_id = editor
+            .project()
+            .active()
+            .clip(&compound_id)
+            .unwrap()
+            .compound_timeline_id()
+            .unwrap()
+            .to_owned();
+        assert_eq!(editor.project().timelines.len(), 2);
+
+        let document = editor.to_document(&settings());
+        let mut reopened = Editor::from_document(&document).expect("reopens compound");
+        reopened
+            .apply(Command::SelectTimeline {
+                timeline_id: internal_id.clone(),
+            })
+            .expect("opens internal timeline");
+        let child = reopened.project().active().clips[0].clone();
+        reopened
+            .apply(Command::MoveClips {
+                moves: vec![ClipMove {
+                    clip_id: child.id.clone(),
+                    start: 1.0,
+                    track_id: child.track_id.clone(),
+                }],
+            })
+            .expect("edits child");
+        assert_eq!(
+            reopened.project().active().clip(&child.id).unwrap().start,
+            1.0
+        );
+
+        reopened
+            .apply(Command::SelectTimeline {
+                timeline_id: parent_id,
+            })
+            .expect("returns to parent");
+        assert!(
+            reopened.project().active().clip(&compound_id).is_some(),
+            "the parent still holds its compound placeholder"
+        );
+        assert_eq!(
+            reopened
+                .project()
+                .active()
+                .clip(&compound_id)
+                .and_then(|clip| clip.compound_timeline_id()),
+            Some(internal_id.as_str()),
+            "the reference survives save/reopen"
+        );
+        assert!(
+            reopened
+                .project()
+                .timelines
+                .iter()
+                .any(|timeline| timeline.id == internal_id),
+            "the internal timeline survives save/reopen"
+        );
+        reopened
+            .apply(Command::DecomposeCompoundClip {
+                clip_id: compound_id.clone(),
+            })
+            .expect("decomposes");
+        assert!(reopened.project().active().clip(&compound_id).is_none());
+        assert_eq!(reopened.project().timelines.len(), 1);
+        assert!(reopened.undo(), "one undo restores the complete compound");
+        assert!(reopened.project().active().clip(&compound_id).is_some());
+        assert_eq!(reopened.project().timelines.len(), 2);
+        assert!(reopened.redo());
+        assert!(reopened.project().active().clip(&compound_id).is_none());
     }
 }

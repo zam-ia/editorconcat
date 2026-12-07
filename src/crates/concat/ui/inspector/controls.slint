@@ -7,7 +7,7 @@ import { Fmt } from "../util.slint";
 import { Glyph, Icon } from "../icons.slint";
 import { NumberField } from "../primitives/number-field.slint";
 import { ColorPicker } from "../primitives/color-picker.slint";
-import { ClipField, ClipKeyData, Keyframes } from "../timeline/model.slint";
+import { ClipField, ClipKeyData, ClipTextField, Eyedropper, Keyframes } from "../timeline/model.slint";
 
 // The clip inspector's controls: a horizontal fader, the Param row that
 // repeats down every tab, a switch, a help disclosure, a note, and a search
@@ -791,6 +791,10 @@ export component ColourField inherits HorizontalLayout {
     in property <color> value;
     /// The colour carries an alpha of its own; see ColorPicker.
     in property <bool> alpha: false;
+    /// The programme-monitor sampler is deliberately opt-in: package effect
+    /// colours do not use ClipTextField and must not pretend they do.
+    in property <bool> allow-eyedropper: false;
+    in property <ClipTextField> picker-field;
 
     callback changed(value: color);
 
@@ -830,6 +834,45 @@ export component ColourField inherits HorizontalLayout {
     }
 
     Rectangle { horizontal-stretch: 1; }
+
+    if root.allow-eyedropper: VerticalLayout {
+        alignment: center;
+
+        Rectangle {
+            width: 24px;
+            height: 24px;
+            border-radius: Theme.r-sm;
+            background: Eyedropper.active && Eyedropper.field == root.picker-field
+                ? Theme.accent.with-alpha(0.18)
+                : eyedrop.has-hover ? Theme.field-hover : Theme.field;
+            border-width: 1px;
+            border-color: Eyedropper.active && Eyedropper.field == root.picker-field
+                ? Theme.accent : Theme.line;
+
+            Icon {
+                width: parent.width;
+                height: parent.height;
+                glyph: Glyph.pointer;
+                size: 13px;
+                tint: Eyedropper.active && Eyedropper.field == root.picker-field
+                    ? Theme.accent : Theme.fg-muted;
+            }
+
+            eyedrop := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if (Eyedropper.active && Eyedropper.field == root.picker-field) {
+                        Eyedropper.active = false;
+                        Eyedropper.cancel();
+                    } else {
+                        Eyedropper.field = root.picker-field;
+                        Eyedropper.active = true;
+                        Eyedropper.request(root.picker-field);
+                    }
+                }
+            }
+        }
+    }
 
     // The hex, typed as well as read. The hash sits in a quiet segment on
     // the left - the number field's unit well, mirrored - because every

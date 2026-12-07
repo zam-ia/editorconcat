@@ -46,6 +46,9 @@ export component TextPanel inherits VerticalLayout {
     callback import-font();
     /// Keep this title's look for new titles and captions.
     callback set-default();
+    /// Apply this look to every explicitly identified subtitle cue as one
+    /// undoable operation, preserving words and timing.
+    callback apply-subtitle-track();
 
     /// Several titles selected together: every knob writes to all of them
     /// and the words, each title's own, are not offered.
@@ -58,6 +61,11 @@ export component TextPanel inherits VerticalLayout {
     property <float> alpha;
     property <float> stroke-width;
     property <float> stroke-alpha;
+    property <float> shadow-intensity;
+    property <float> shadow-blur;
+    property <float> shadow-distance;
+    property <float> glow-intensity;
+    property <float> glow-blur;
     property <float> plate-alpha;
     property <float> plate-radius;
     /// The background's air, in pixels of the frame like the box's sides.
@@ -80,9 +88,6 @@ export component TextPanel inherits VerticalLayout {
     property <float> last-h;
     property <float> offset-x;
     property <float> offset-y;
-    property <int> weight-index;
-
-    property <[float]> weights: [400, 500, 600, 700];
     /// The label column of the rows whose label is two words.
     property <length> label-w: 74px;
     property <float> frame-w: Math.max(1, root.selected.frame-width);
@@ -93,6 +98,11 @@ export component TextPanel inherits VerticalLayout {
         root.alpha = root.selected.text-opacity;
         root.stroke-width = root.selected.stroke-width;
         root.stroke-alpha = root.selected.stroke-opacity;
+        root.shadow-intensity = root.selected.shadow-intensity;
+        root.shadow-blur = root.selected.shadow-blur;
+        root.shadow-distance = root.selected.shadow-distance;
+        root.glow-intensity = root.selected.glow-intensity;
+        root.glow-blur = root.selected.glow-blur;
         root.plate-alpha = root.selected.plate-opacity;
         root.plate-radius = root.selected.plate-radius;
         root.plate-pad-x = root.selected.plate-padding-x * root.frame-h;
@@ -105,9 +115,6 @@ export component TextPanel inherits VerticalLayout {
         root.h-mode = root.box-h > 0 ? 0 : 1;
         root.offset-x = root.selected.offset-x;
         root.offset-y = root.selected.offset-y;
-        root.weight-index = root.selected.font-weight >= 700 ? 3
-            : root.selected.font-weight >= 600 ? 2
-            : root.selected.font-weight >= 500 ? 1 : 0;
     }
 
     init => { root.seed(); }
@@ -289,9 +296,13 @@ export component TextPanel inherits VerticalLayout {
             // names one this machine does not have.
             FontPicker {
                 family: root.selected.font-family;
+                weight: root.selected.font-weight;
+                italic: root.selected.italic;
                 missing: root.selected.font-missing;
-                picked(family) => {
+                picked(family, weight, italic) => {
                     root.set-text(ClipTextField.font-family, family);
+                    root.set(ClipField.font-weight, weight);
+                    root.set(ClipField.italic, italic ? 1 : 0);
                     root.commit();
                 }
             }
@@ -314,17 +325,30 @@ export component TextPanel inherits VerticalLayout {
                 ghost: true;
                 clicked => { root.set-default(); }
             }
+            Button {
+                label: I18n.lang == "es" ? "Aplicar a subtítulos" : "Apply to subtitles";
+                ghost: true;
+                clicked => { root.apply-subtitle-track(); }
+            }
         }
 
         Row {
             label: I18n.t("textPanel.fontWeight");
             label-width: root.label-w;
-            Select {
-                options: [I18n.t("textPanel.regular"), I18n.t("common.medium"), I18n.t("textPanel.semibold"), I18n.t("textPanel.bold")];
-                current <=> root.weight-index;
-                changed(index) => {
-                    root.set(ClipField.font-weight, root.weights[index]);
-                    root.commit();
+            Rectangle {
+                height: Theme.h;
+                horizontal-stretch: 1;
+                background: Theme.field;
+                border-radius: Theme.r;
+                Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    text: "\{Math.round(root.selected.font-weight)}"
+                        + (root.selected.italic ? " · Italic" : "");
+                    color: Theme.fg-muted;
+                    font-size: Theme.fs;
+                    vertical-alignment: center;
                 }
             }
         }
@@ -354,6 +378,8 @@ export component TextPanel inherits VerticalLayout {
             label: I18n.t("common.color");
             value: root.selected.fill;
             alpha: false;
+            allow-eyedropper: true;
+            picker-field: ClipTextField.color;
             changed(colour) => { root.set-colour(ClipTextField.color, colour); root.commit(); }
         }
 
@@ -377,6 +403,64 @@ export component TextPanel inherits VerticalLayout {
             HelpButton { text: I18n.t("textPanel.softShadowUnderWords"); }
 
             toggled(on) => { root.set(ClipField.shadow, on ? 1 : 0); root.commit(); }
+        }
+
+        if root.selected.shadow: ColourField {
+            label: I18n.lang == "es" ? "Color de sombra" : "Shadow colour";
+            value: root.selected.shadow-color;
+            alpha: false;
+            allow-eyedropper: true;
+            picker-field: ClipTextField.shadow-color;
+            changed(colour) => { root.set-colour(ClipTextField.shadow-color, colour); root.commit(); }
+        }
+        if root.selected.shadow: Param {
+            label: I18n.lang == "es" ? "Intensidad" : "Intensity";
+            value <=> root.shadow-intensity;
+            minimum: 0; maximum: 1; step: 0.01; default-value: 0.588;
+            fmt: ParamFormat.fraction; unit: "%"; unit-scale: 100;
+            changed(v) => { root.set(ClipField.shadow-intensity, v); root.commit(); }
+        }
+        if root.selected.shadow: Param {
+            label: I18n.lang == "es" ? "Difusión" : "Diffusion";
+            value <=> root.shadow-blur;
+            minimum: 0; maximum: 0.5; step: 0.005; default-value: 0.04;
+            fmt: ParamFormat.fraction; unit: "%"; unit-scale: 100;
+            changed(v) => { root.set(ClipField.shadow-blur, v); root.commit(); }
+        }
+        if root.selected.shadow: Param {
+            label: I18n.lang == "es" ? "Distancia" : "Distance";
+            value <=> root.shadow-distance;
+            minimum: 0; maximum: 0.5; step: 0.005; default-value: 0.07;
+            fmt: ParamFormat.fraction; unit: "%"; unit-scale: 100;
+            changed(v) => { root.set(ClipField.shadow-distance, v); root.commit(); }
+        }
+
+        SwitchRow {
+            label: I18n.lang == "es" ? "Resplandor" : "Glow";
+            checked: root.selected.glow;
+            toggled(on) => { root.set(ClipField.glow, on ? 1 : 0); root.commit(); }
+        }
+        if root.selected.glow: ColourField {
+            label: I18n.lang == "es" ? "Color del resplandor" : "Glow colour";
+            value: root.selected.glow-color;
+            alpha: false;
+            allow-eyedropper: true;
+            picker-field: ClipTextField.glow-color;
+            changed(colour) => { root.set-colour(ClipTextField.glow-color, colour); root.commit(); }
+        }
+        if root.selected.glow: Param {
+            label: I18n.lang == "es" ? "Intensidad" : "Intensity";
+            value <=> root.glow-intensity;
+            minimum: 0; maximum: 1; step: 0.01; default-value: 0.5;
+            fmt: ParamFormat.fraction; unit: "%"; unit-scale: 100;
+            changed(v) => { root.set(ClipField.glow-intensity, v); root.commit(); }
+        }
+        if root.selected.glow: Param {
+            label: I18n.lang == "es" ? "Difusión" : "Diffusion";
+            value <=> root.glow-blur;
+            minimum: 0; maximum: 0.5; step: 0.005; default-value: 0.08;
+            fmt: ParamFormat.fraction; unit: "%"; unit-scale: 100;
+            changed(v) => { root.set(ClipField.glow-blur, v); root.commit(); }
         }
 
         // The background: the plate, to the painter and the document. A
@@ -403,6 +487,8 @@ export component TextPanel inherits VerticalLayout {
             label: I18n.t("textPanel.backgroundColor");
             value: root.selected.plate.with-alpha(1);
             alpha: false;
+            allow-eyedropper: true;
+            picker-field: ClipTextField.background;
             changed(shade) => {
                 root.set-colour(ClipTextField.background, shade.with-alpha(root.plate-alpha));
                 root.commit();
@@ -516,6 +602,8 @@ export component TextPanel inherits VerticalLayout {
             label: I18n.t("common.color");
             value: root.selected.stroke;
             alpha: true;
+            allow-eyedropper: true;
+            picker-field: ClipTextField.stroke-color;
             changed(shade) => {
                 root.set-colour(ClipTextField.stroke-color, shade);
                 root.commit();

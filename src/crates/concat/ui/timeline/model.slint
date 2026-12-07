@@ -50,6 +50,11 @@ export enum TrackSize { auto, small, medium, large }
 /// the other.
 export struct TrackData {
     id: string,
+    /// Generated V1/V2/A1 label or the user's track name.
+    label: string,
+    /// 0 legacy, 1 main visual, 2 visual overlay, 3 audio.
+    role: int,
+    sync-lock: bool,
     visible: bool,
     muted: bool,
     /// What the header's dropdown shows, and what `height` was resolved from.
@@ -168,7 +173,8 @@ export enum ClipField {
     volume, speed, preserve-pitch, fade-in, fade-out,
     flip-h, flip-v, blend, crop-left, crop-top, crop-right, crop-bottom,
     font-size, font-weight, italic, text-opacity, align,
-    stroke-width, shadow, line-height, tracking, text-width, text-height,
+    stroke-width, shadow, shadow-intensity, shadow-blur, shadow-distance,
+    glow, glow-intensity, glow-blur, line-height, tracking, text-width, text-height,
     stroke-opacity,
     /// the background's opacity is its colour's alpha, as the stroke's is;
     /// its corner radius is a fraction of frame height
@@ -182,7 +188,7 @@ export enum ClipField {
     stabilize, stabilize-smoothness, stabilize-max-zoom, stabilize-tripod,
     /// which of the media's audio tracks the clip plays, as a row of
     /// Editor.audio-tracks
-    audio-track,
+    audio-track, audio-channel-routing,
     /// the mask: its shape as a place in the picker, below zero for none;
     /// whether it keeps the outside; and its numbers, each keyable - the
     /// centre as fractions of the picture from its middle, the box in the
@@ -324,10 +330,22 @@ export global Backdrop {
 
 /// The same again for the properties that are text rather than numbers.
 export enum ClipTextField {
-    content, font-family, color, stroke-color, background,
+    content, font-family, color, stroke-color, shadow-color, glow-color, background,
     shape-fill, shape-stroke,
     shape-gradient-color-1, shape-gradient-color-2,
     shape-gradient-color-3, shape-gradient-color-4,
+}
+
+/// One-shot colour sampling from the composited programme monitor.
+///
+/// The inspector owns which colour is being edited; the monitor owns the
+/// pixel. Keeping the short-lived hand-off here avoids coupling either pane
+/// to the other and makes Escape cancellation work at the window level.
+export global Eyedropper {
+    in-out property <bool> active;
+    in-out property <ClipTextField> field;
+    callback request(field: ClipTextField);
+    callback cancel();
 }
 
 /// The selected clip, flattened for the inspector.
@@ -387,6 +405,8 @@ export struct SelectedClipData {
     /// Editor.audio-tracks; 0 is the file's first, and the only row a file
     /// with one track has
     audio-track: int,
+    /// 0 original, 1 L to both, 2 R to both, 3 swap, 4 dual mono.
+    audio-channel-routing: int,
     speed: float,
     preserve-pitch: bool,
     // the picture's edges and colour
@@ -504,6 +524,16 @@ export struct SelectedClipData {
     /// the stroke colour's alpha, 0..1, as its own dial
     stroke-opacity: float,
     shadow: bool,
+    shadow-color: color,
+    shadow-color-hex: string,
+    shadow-intensity: float,
+    shadow-blur: float,
+    shadow-distance: float,
+    glow: bool,
+    glow-color: color,
+    glow-color-hex: string,
+    glow-intensity: float,
+    glow-blur: float,
     /// the background behind the words - the plate, to the painter; fully
     /// transparent means none
     plate: color,

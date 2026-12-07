@@ -104,6 +104,69 @@ pub struct AudioTrack {
     pub language: String,
 }
 
+/// Non-destructive channel mapping applied to one clip before its ordinary
+/// audio filters. `Original` is omitted from old and new documents alike, so
+/// every 0.2.x project keeps sounding exactly as it did.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AudioChannelRouting {
+    /// Preserve the decoded layout.
+    #[default]
+    Original,
+    /// Copy the left input to both stereo outputs.
+    LeftToBoth,
+    /// Copy the right input to both stereo outputs.
+    RightToBoth,
+    /// Exchange the left and right outputs.
+    Swap,
+    /// Average left and right, then send that mono result to both outputs.
+    DualMono,
+}
+
+impl AudioChannelRouting {
+    /// True for the backward-compatible default; used by serde omission.
+    pub fn is_original(value: &Self) -> bool {
+        *value == Self::Original
+    }
+
+    /// The fixed, internally-authored FFmpeg stage. It never contains user
+    /// input and therefore cannot escape the clip's filter slot.
+    pub fn filter(self) -> &'static str {
+        match self {
+            Self::Original => "",
+            Self::LeftToBoth => "pan=stereo|c0=c0|c1=c0",
+            Self::RightToBoth => "pan=stereo|c0=c1|c1=c1",
+            Self::Swap => "pan=stereo|c0=c1|c1=c0",
+            // -6 dB coefficients avoid the accidental +6 dB sum of two
+            // correlated full-scale channels.
+            Self::DualMono => "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1",
+        }
+    }
+
+    /// Reads the stable order exposed by the inspector.
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::LeftToBoth,
+            2 => Self::RightToBoth,
+            3 => Self::Swap,
+            4 => Self::DualMono,
+            _ => Self::Original,
+        }
+    }
+
+    /// Returns the stable order exposed by the inspector.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Original => 0,
+            Self::LeftToBoth => 1,
+            Self::RightToBoth => 2,
+            Self::Swap => 3,
+            Self::DualMono => 4,
+        }
+    }
+}
+
 /// The levels a media file's picture spans, when the person says so over
 /// whatever the file claims: video range, 16-235, or full range, 0-255.
 /// A screen recording written full and tagged nothing plays grey where it
@@ -119,6 +182,33 @@ pub enum ColorRange {
     Limited,
     /// 0-255: what screen recorders and some phones write.
     Full,
+}
+
+/// How an SDR picture must be interpreted before creative grading. `Auto`
+/// preserves the file's existing behaviour and is deliberately omitted from
+/// old documents. Log sources are explicit because ordinary container colour
+/// tags do not reliably distinguish the two Sony gamuts.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceColor {
+    /// Trust the decoder metadata. For existing projects this is the only
+    /// value, so opening them cannot silently change their appearance.
+    #[default]
+    Auto,
+    /// Rec.709 SDR, explicitly confirmed by the user.
+    Rec709,
+    /// Sony S-Log3 transfer with S-Gamut3.Cine primaries.
+    SonySlog3Sgamut3Cine,
+    /// Sony S-Log3 transfer with S-Gamut3 primaries.
+    SonySlog3Sgamut3,
+}
+
+impl SourceColor {
+    /// Whether decoder metadata, rather than an explicit override, wins.
+    pub fn is_auto(&self) -> bool {
+        *self == SourceColor::Auto
+    }
 }
 
 /// One entry in the media bin: a file the user imported, plus what the host's
@@ -182,6 +272,11 @@ pub struct MediaItem {
     #[serde(default, skip_serializing_if = "ColorSpace::is_sdr")]
     #[serde(deserialize_with = "wire::color_space")]
     pub color_space: ColorSpace,
+    /// Manual input transform. Auto leaves the decoder's existing result
+    /// untouched; explicit Sony Log choices add one technical GPU transform
+    /// before the clip's editable creative effects.
+    #[serde(default, skip_serializing_if = "SourceColor::is_auto")]
+    pub source_color: SourceColor,
     /// Where the file came from when the editor made it; see
     /// [`MediaOrigin`]. Absent, and left out of the document, for an
     /// import, and read as absent when it names an origin this build does
@@ -208,7 +303,33 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
-/// A lane. Deliberately untyped: any media goes on any track.
+/// The persistent editorial role of a lane. Legacy accepts every clip and is
+/// the compatibility view for projects written before typed tracks existed.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrackRole {
+    /// Untyped 0.2.x lane; accepts every clip and is never reordered.
+    #[default]
+    Legacy,
+    /// V1, the magnetic visual spine of a new timeline.
+    MainVisual,
+    /// A visual overlay lane above V1.
+    Visual,
+    /// An independently mixed audio lane below V1.
+    Audio,
+}
+
+impl TrackRole {
+    /// Whether the lane uses the backwards-compatible untyped semantics.
+    pub fn is_legacy(&self) -> bool {
+        *self == TrackRole::Legacy
+    }
+}
+
+/// A lane. New projects carry an explicit role; old documents deserialize as
+/// `Legacy`. The reader upgrades unambiguous audio/V1/overlay stacks and keeps
+/// ambiguous or mixed lanes permissive.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Track {
@@ -219,6 +340,15 @@ pub struct Track {
     pub visible: bool,
     /// Audio on this track is silent when true.
     pub muted: bool,
+    /// V1, an upper visual lane, an audio lane, or compatibility mode.
+    #[serde(default, skip_serializing_if = "TrackRole::is_legacy")]
+    pub role: TrackRole,
+    /// Optional user label. Empty keeps the generated V/A label.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Whether ripples on V1 carry this lane's later clips with them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sync_lock: bool,
     /// Fields this build does not know, kept so they round-trip.
     #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
@@ -230,7 +360,28 @@ impl Default for Track {
             id: String::new(),
             visible: true,
             muted: false,
+            role: TrackRole::Legacy,
+            name: String::new(),
+            sync_lock: false,
             extra: Map::new(),
+        }
+    }
+}
+
+impl Track {
+    /// Whether this lane accepts a clip without changing its role. Legacy
+    /// lanes remain permissive; typed lanes keep picture and sound regions
+    /// distinct. Video is visual even when it also carries embedded audio.
+    pub fn accepts(&self, kind: ClipKind) -> bool {
+        match self.role {
+            TrackRole::Legacy => true,
+            // The historic bottom lane accepted picture clips, and many 0.2.x
+            // projects rely on that. Keep that direction permissive while the
+            // visual lanes still reject audio, so loading and rearranging old
+            // edits stays lossless.
+            TrackRole::Audio => true,
+            TrackRole::MainVisual => matches!(kind, ClipKind::Video | ClipKind::Image),
+            TrackRole::Visual => kind != ClipKind::Audio,
         }
     }
 }
@@ -1269,11 +1420,14 @@ pub struct ClipKey {
 
 /// How near two keys on one property have to be to count as the same key.
 ///
-/// A fraction and not a duration, because that is what `at` is. Two
-/// thousandths of a clip is under a frame for anything up to about twenty
-/// seconds, which is the length where "the playhead is on that key" stops
-/// being a question a user can answer by looking.
-pub const KEY_EPSILON: f64 = 0.002;
+/// Key positions are fractions of the clip duration. A tolerance of 0.002
+/// treats several *different frames* as one key on longer clips: on a 60 s
+/// clip it spans 120 ms (over three frames at 30 fps). That makes the add
+/// diamond remove or overwrite a prior key instead of creating the next.
+/// A one-millionth of a clip is still wide enough for f32 UI roundtrips,
+/// while allowing adjacent frames to have independent keys on normal edits.
+/// Keep this shared for clip and effect keys, navigation and split/trim.
+pub const KEY_EPSILON: f64 = 0.000_001;
 
 /// One point of a speed curve.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1605,6 +1759,23 @@ pub struct TextStyle {
     pub stroke_color: String,
     /// A drop shadow for legibility over footage. On by default.
     pub shadow: bool,
+    /// Shadow colour. Opacity remains a separate control so choosing a
+    /// colour never changes the strength the user dialled.
+    pub shadow_color: String,
+    /// Shadow alpha multiplier, 0..=1.
+    pub shadow_intensity: f64,
+    /// Shadow diffusion radius as a share of the text em.
+    pub shadow_blur: f64,
+    /// Shadow displacement as a share of the text em.
+    pub shadow_distance: f64,
+    /// A centred soft halo around the glyphs.
+    pub glow: bool,
+    /// Glow colour.
+    pub glow_color: String,
+    /// Glow alpha multiplier, 0..=1.
+    pub glow_intensity: f64,
+    /// Glow diffusion radius as a share of the text em.
+    pub glow_blur: f64,
     /// A solid background behind the text, `#rrggbb[aa]`; its alpha is the
     /// background's opacity. Empty string for none. The painter and older
     /// comments call it the plate.
@@ -1656,6 +1827,12 @@ impl TextStyle {
         self.font_weight = finite(self.font_weight, base.font_weight).clamp(100.0, 900.0);
         self.opacity = finite(self.opacity, base.opacity).clamp(0.0, 1.0);
         self.stroke_width = finite(self.stroke_width, base.stroke_width).max(0.0);
+        self.shadow_intensity =
+            finite(self.shadow_intensity, base.shadow_intensity).clamp(0.0, 1.0);
+        self.shadow_blur = finite(self.shadow_blur, base.shadow_blur).clamp(0.0, 0.5);
+        self.shadow_distance = finite(self.shadow_distance, base.shadow_distance).clamp(0.0, 0.5);
+        self.glow_intensity = finite(self.glow_intensity, base.glow_intensity).clamp(0.0, 1.0);
+        self.glow_blur = finite(self.glow_blur, base.glow_blur).clamp(0.0, 0.5);
         self.line_height = finite(self.line_height, base.line_height).max(0.5);
         self.tracking = finite(self.tracking, base.tracking);
         self.max_width = finite(self.max_width, base.max_width).max(0.0);
@@ -1683,6 +1860,14 @@ impl Default for TextStyle {
             stroke_width: 0.0,
             stroke_color: "#000000".to_owned(),
             shadow: true,
+            shadow_color: "#000000".to_owned(),
+            shadow_intensity: 150.0 / 255.0,
+            shadow_blur: 0.04,
+            shadow_distance: 0.07,
+            glow: false,
+            glow_color: "#ffffff".to_owned(),
+            glow_intensity: 0.5,
+            glow_blur: 0.08,
             background: String::new(),
             background_radius: 0.0135,
             background_padding_x: 0.0315,
@@ -1970,6 +2155,9 @@ pub struct Clip {
     /// were told apart and every clip of a file with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_stream: Option<u32>,
+    /// How this clip's selected stream is mapped to the stereo editor mix.
+    #[serde(default, skip_serializing_if = "AudioChannelRouting::is_original")]
+    pub audio_channel_routing: AudioChannelRouting,
     /// True when a video clip's embedded audio is detached out of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
@@ -2050,6 +2238,18 @@ impl Default for Clip {
 }
 
 impl Clip {
+    /// The internal timeline this placeholder represents, when it is a
+    /// non-destructive compound clip. Kept in flattened metadata so older
+    /// builds preserve it even though they cannot open it.
+    pub fn compound_timeline_id(&self) -> Option<&str> {
+        self.extra.get("compoundTimelineId").and_then(Value::as_str)
+    }
+
+    /// Whether this clip is an editable compound placeholder.
+    pub fn is_compound(&self) -> bool {
+        self.compound_timeline_id().is_some()
+    }
+
     /// A clip with nothing set but what names and places it: unity gain,
     /// scale and speed, no fades, no effects, no keys. Every constructor
     /// starts here and sets the few fields its kind needs, so a field added
@@ -2095,6 +2295,7 @@ impl Clip {
             filters: Vec::new(),
             video_effects: Vec::new(),
             audio_stream: None,
+            audio_channel_routing: AudioChannelRouting::Original,
             muted: None,
             detached_from: None,
             transition_in: None,
@@ -2758,12 +2959,33 @@ impl Project {
                 name: "Timeline 1".to_owned(),
                 video,
                 background: Background::None,
-                tracks: (1..=4)
-                    .map(|number| Track {
-                        id: format!("T{number}"),
+                // Stored bottom first: A1, then the magnetic spine V1, then
+                // two overlay lanes. More lanes are minted dynamically.
+                tracks: [
+                    Track {
+                        id: "T1".to_owned(),
+                        role: TrackRole::Audio,
                         ..Track::default()
-                    })
-                    .collect(),
+                    },
+                    Track {
+                        id: "T2".to_owned(),
+                        role: TrackRole::MainVisual,
+                        ..Track::default()
+                    },
+                    Track {
+                        id: "T3".to_owned(),
+                        role: TrackRole::Visual,
+                        sync_lock: true,
+                        ..Track::default()
+                    },
+                    Track {
+                        id: "T4".to_owned(),
+                        role: TrackRole::Visual,
+                        sync_lock: true,
+                        ..Track::default()
+                    },
+                ]
+                .into(),
                 clips: Vec::new(),
                 extra: Map::new(),
             })],
@@ -2931,5 +3153,71 @@ impl Timeline {
             .iter()
             .map(|clip| clip.start + clip.duration)
             .fold(0.0, f64::max)
+    }
+}
+
+#[cfg(test)]
+mod keyframe_precision_tests {
+    use super::*;
+
+    /// On a sixty-second clip, the old normalized 0.002 tolerance swallowed
+    /// more than three frames at 30 fps. Neighbouring frames must stay separate.
+    #[test]
+    fn successive_frames_on_a_long_clip_hold_independent_scale_keys() {
+        let mut clip = Clip::blank(
+            "keyframe-test",
+            "V1",
+            ClipKind::Video,
+            "Long video",
+            0.0,
+            60.0,
+        );
+        let fps = 30.0;
+        let duration = 60.0;
+        let positions = [10.0, 10.0 + 1.0 / fps, 10.0 + 2.0 / fps];
+        for (index, seconds) in positions.into_iter().enumerate() {
+            let at = seconds / duration;
+            clip.set_key(
+                KeyProperty::Scale,
+                at,
+                1.0 + index as f64 * 0.25,
+                KeyEase::LINEAR,
+            );
+        }
+        let keys: Vec<_> = clip.keys_on(KeyProperty::Scale).collect();
+        assert_eq!(
+            keys.len(),
+            3,
+            "one key per actual frame, not one per 0.2% of the clip"
+        );
+        assert!(keys.windows(2).all(|pair| pair[0].at < pair[1].at));
+        assert_eq!(
+            clip.value_at(KeyProperty::Scale, positions[1] / duration),
+            1.25
+        );
+        assert!(clip.clear_key(KeyProperty::Scale, positions[1] / duration));
+        assert_eq!(clip.keys_on(KeyProperty::Scale).count(), 2);
+        assert!(
+            clip.key_at(KeyProperty::Scale, positions[0] / duration)
+                .is_some()
+        );
+        assert!(
+            clip.key_at(KeyProperty::Scale, positions[2] / duration)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn successive_frames_have_independent_adjustment_effect_keys() {
+        let mut effect = AppliedFilter::new("concat.adjust");
+        let first = 15.0 / 90.0;
+        let next = (15.0 + 1.0 / 30.0) / 90.0;
+        effect.set_key("exposure", first, 0.0, KeyEase::LINEAR);
+        effect.set_key("exposure", next, 0.5, KeyEase::LINEAR);
+        assert_eq!(effect.keys_on("exposure").len(), 2);
+        assert!(effect.key_at("exposure", first).is_some());
+        assert!(effect.key_at("exposure", next).is_some());
+        assert!(effect.clear_key("exposure", next));
+        assert_eq!(effect.keys_on("exposure").len(), 1);
     }
 }

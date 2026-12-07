@@ -13,15 +13,16 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    AppliedFilter, AudioTrack, Background, Clip, ClipKind, ClipMask, ColorRange, ColorSpace, Crop,
-    CustomFont, Cutout, CutoutMode, Enhanced, Framing, KeyEase, KeyProperty, MediaItem, MediaKind,
-    MediaOrigin, Project, ShapeStyle, SpeedPoint, Stabilize, Stroke, TextStyle, Timeline, Track,
-    Transition, VideoSettings,
+    AppliedFilter, AudioChannelRouting, AudioTrack, Background, Clip, ClipKind, ClipMask,
+    ColorRange, ColorSpace, Crop, CustomFont, Cutout, CutoutMode, Enhanced, Framing, KeyEase,
+    KeyProperty, MediaItem, MediaKind, MediaOrigin, Project, ShapeStyle, SourceColor, SpeedPoint,
+    Stabilize, Stroke, TextStyle, Timeline, Track, TrackRole, Transition, VideoSettings,
 };
 
 mod audio;
 mod clips;
 pub use clips::{PlayheadSide, consolidation_clips, delete_to_playhead, why_not_merge};
+mod compounds;
 mod media;
 mod properties;
 mod timelines;
@@ -160,6 +161,16 @@ pub struct ClipPatch {
     )]
     #[cfg_attr(feature = "schema", schemars(with = "Option<TextStyle>"))]
     pub text: Option<Option<TextStyle>>,
+    /// The shape styling, with the same three-way semantics as `text`.
+    /// This patches the style already persisted on a shape clip; it does not
+    /// alter the project document schema used by 0.2.x projects.
+    #[serde(
+        default,
+        with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<ShapeStyle>"))]
+    pub shape: Option<Option<ShapeStyle>>,
     /// Which of the media's audio streams the clip plays, by stream index:
     /// absent leaves it alone, null goes back to the file's first, a value
     /// names one. See `Clip::audio_stream`.
@@ -170,6 +181,9 @@ pub struct ClipPatch {
     )]
     #[cfg_attr(feature = "schema", schemars(with = "Option<u32>"))]
     pub audio_stream: Option<Option<u32>>,
+    /// Non-destructive mapping of the selected stream into the stereo mix.
+    #[serde(default)]
+    pub audio_channel_routing: Option<AudioChannelRouting>,
     /// The clip's own background over the timeline's: absent leaves it
     /// alone, null goes back to following the timeline's, a value - black
     /// included - is the clip's own. See `Clip::background`.
@@ -371,6 +385,23 @@ pub enum Command {
         /// Vertical placement as a frame-height fraction, clamped like
         /// SetClipTransform. Lower thirds are made of this.
         #[serde(default)]
+        offset_y: Option<f64>,
+    },
+    /// Places an explicitly identified subtitle cue. It renders as an
+    /// ordinary text clip, but its persistent role lets SRT export and
+    /// whole-track styling distinguish captions from title cards without
+    /// guessing that the busiest title lane must be subtitles.
+    AddSubtitleClip {
+        /// Optional destination lane; None follows the same above-picture
+        /// placement as a regular title.
+        track_id: Option<String>,
+        /// Timeline position in seconds.
+        start: f64,
+        /// Words and appearance of the cue.
+        style: Option<TextStyle>,
+        /// Cue duration in seconds.
+        duration: Option<f64>,
+        /// Vertical placement as a fraction of frame height.
         offset_y: Option<f64>,
     },
     /// Places a shape: a clip with no media behind it that draws one
@@ -633,6 +664,21 @@ pub enum Command {
         /// The completed, probed render stored in the project media folder.
         item: NewMedia,
     },
+    /// Moves two or more selected clips into an editable internal timeline
+    /// and replaces them with one compound placeholder.
+    CreateCompoundClip {
+        /// Stable ids of the selected clips, across any compatible lanes.
+        clip_ids: Vec<String>,
+        /// Optional label for the internal timeline and placeholder.
+        #[serde(default)]
+        name: String,
+    },
+    /// Restores a compound's internal clips to the parent timeline and
+    /// removes the internal sequence.
+    DecomposeCompoundClip {
+        /// The compound placeholder on the active parent timeline.
+        clip_id: String,
+    },
     /// Deletes clips from the active timeline. Unknown ids are ignored.
     RemoveClips {
         /// The clips to delete.
@@ -823,6 +869,43 @@ pub enum Command {
         /// own tag.
         range: Option<ColorRange>,
     },
+    /// Overrides the input colour interpretation for one media item. Auto
+    /// restores metadata-driven behaviour.
+    SetMediaSourceColor {
+        /// The bin item whose decoder interpretation is overridden.
+        media_id: String,
+        /// Explicit input transfer/gamut, or [`SourceColor::Auto`].
+        source: SourceColor,
+    },
+}
+
+/// One non-destructive loudness-normalization edit for existing clips.
+/// Constant gain and every volume automation point move by the same factor;
+/// wrapping the returned children in one [`Command::Batch`] makes undo/redo
+/// atomic without adding a persisted project field or command variant.
+pub fn normalize_clip_gain(clips: &[Clip], gain: f64) -> Command {
+    let gain = if gain.is_finite() { gain.max(0.0) } else { 1.0 };
+    let mut commands = Vec::new();
+    for clip in clips {
+        commands.push(Command::UpdateClip {
+            clip_id: clip.id.clone(),
+            patch: ClipPatch {
+                volume: Some(clip.volume * gain),
+                ..ClipPatch::default()
+            },
+        });
+        commands.extend(
+            clip.keys_on(KeyProperty::Volume)
+                .map(|key| Command::SetClipKey {
+                    clip_id: clip.id.clone(),
+                    property: KeyProperty::Volume,
+                    at: key.at,
+                    value: key.value * gain,
+                    ease: key.ease,
+                }),
+        );
+    }
+    Command::Batch { commands }
 }
 
 /// What a command produced, beyond the new state: the ids it minted, so the
@@ -861,6 +944,9 @@ pub enum CommandError {
     /// A clip-placing command named a track no longer on the timeline.
     #[error("That track no longer exists.")]
     TrackGone,
+    /// A visual clip was sent to an audio lane or sound to a visual lane.
+    #[error("That clip type is not compatible with the destination track.")]
+    IncompatibleTrack,
     /// A first-free-track placement found a timeline with no tracks at all.
     #[error("There are no tracks.")]
     NoTracks,
@@ -871,6 +957,12 @@ pub enum CommandError {
         /// The [`why_not_merge`] sentence, verbatim.
         reason: String,
     },
+    #[error("Select two or more distinct clips to create a compound clip.")]
+    /// Compound creation requires a distinct non-nested multi-selection.
+    CannotCompound,
+    #[error("That clip is not an editable compound clip.")]
+    /// The requested placeholder or internal timeline does not exist.
+    NotCompound,
     /// [`Command::RemoveTrack`] would have deleted the last track.
     #[error("A timeline needs at least one track.")]
     LastTrack,
@@ -1021,6 +1113,13 @@ impl Command {
                 offset_y,
                 style,
                 ..
+            }
+            | Command::AddSubtitleClip {
+                start,
+                duration,
+                offset_y,
+                style,
+                ..
             } => {
                 bad([*start])
                     || bad(*duration)
@@ -1110,6 +1209,17 @@ impl Command {
                             style.max_height,
                         ])
                     })
+                    || patch.shape.iter().flatten().any(|style| {
+                        bad([style.size, style.stroke_width])
+                            || style.gradient.as_ref().is_some_and(|gradient| {
+                                bad([
+                                    gradient.angle,
+                                    gradient.center_x,
+                                    gradient.center_y,
+                                    gradient.radius,
+                                ]) || gradient.stops.iter().any(|stop| !stop.position.is_finite())
+                            })
+                    })
             }
             Command::SetClipSpeed { speed, .. } => bad([*speed]),
             Command::FrameClip { at, .. } => bad([*at]),
@@ -1188,11 +1298,13 @@ pub fn apply(
         | Command::AddFont { .. }
         | Command::RemoveFont { .. }
         | Command::UpdateMediaPath { .. }
-        | Command::SetMediaColorRange { .. }) => media::apply(project, mint, command),
+        | Command::SetMediaColorRange { .. }
+        | Command::SetMediaSourceColor { .. }) => media::apply(project, mint, command),
         command @ (Command::AddClip { .. }
         | Command::AddClipAtFirstFree { .. }
         | Command::AddClipsInSequence { .. }
         | Command::AddTextClip { .. }
+        | Command::AddSubtitleClip { .. }
         | Command::AddShapeClip { .. }
         | Command::AddLayerClip { .. }
         | Command::MoveClips { .. }
@@ -1204,6 +1316,9 @@ pub fn apply(
         | Command::MergeClips { .. }
         | Command::ConsolidateClips { .. }
         | Command::RemoveClips { .. }) => clips::apply(project, mint, command),
+        command @ (Command::CreateCompoundClip { .. } | Command::DecomposeCompoundClip { .. }) => {
+            compounds::apply(project, mint, command)
+        }
         command @ (Command::UpdateClip { .. }
         | Command::SetClipSpeed { .. }
         | Command::SetClipCutout { .. }

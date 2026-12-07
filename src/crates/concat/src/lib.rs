@@ -342,8 +342,8 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
     // the window should not open a moment late for a list nobody is
     // looking at yet.
     host::spawn(
-        || concat_text::Fonts::new().families(),
-        |studio, _, _, families| studio.system_fonts_known(families),
+        || concat_text::Fonts::new().catalogue(),
+        |studio, _, _, catalogue| studio.system_fonts_known(catalogue),
     );
 
     // Handed over once, here, and never replaced: a fresh model is a reset,
@@ -420,6 +420,8 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
         editor.set_font_families(ModelRc::from(models.font_families.clone()));
         app.global::<FontSearch>()
             .set_matches(ModelRc::from(models.font_matches.clone()));
+        app.global::<FontSearch>()
+            .set_variants(ModelRc::from(models.font_variants.clone()));
     }
 
     // Settings > About's block, gathered once: nothing in it changes while
@@ -613,6 +615,13 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
     }
 
     let editor = app.global::<Editor>();
+    let eyedropper = app.global::<Eyedropper>();
+    eyedropper.on_request(on_window!(|state, field: ClipTextField| {
+        state.eyedropper_request(field);
+    }));
+    eyedropper.on_cancel(on_window!(|state| {
+        state.eyedropper_cancel();
+    }));
 
     // ── the launch screen ──
     app.on_start_compose(on_window!(|state| {
@@ -838,6 +847,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
     // the answer later, on the window's thread.
     editor.on_text_style_default(on_window!(|state| {
         state.use_title_style_for_new();
+    }));
+    editor.on_subtitle_style_track(on_window!(|state| {
+        state.apply_title_style_to_subtitles();
     }));
     editor.on_import_font(|| {
         Shell::with(|shell, _| {
@@ -1282,6 +1294,27 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
         }
     ));
 
+    editor.on_audio_meter_analyse(on_window!(|state, scope: i32| {
+        state.audio_meter_analyse(scope);
+    }));
+    editor.on_audio_meter_cancel(on_window!(|state| {
+        state.audio_meter_cancel();
+    }));
+    editor.on_audio_meter_set_target(on_window!(
+        |state, integrated_lufs: f32, max_true_peak_dbtp: f32| {
+            state.audio_meter_target(integrated_lufs, max_true_peak_dbtp);
+        }
+    ));
+    editor.on_audio_meter_set_mode(on_window!(|state, mode: i32| {
+        state.audio_meter_mode(mode);
+    }));
+    editor.on_audio_meter_apply(on_window!(|state| {
+        state.audio_meter_apply();
+    }));
+    editor.on_scope_request(on_window!(|state| {
+        state.color_scopes_request();
+    }));
+
     editor.on_chain_set_colour(on_lanes!(
         |state, index: i32, key: SharedString, value: slint::Color| {
             state.chain_set_colour(index, key.as_str(), value);
@@ -1338,6 +1371,18 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
     app.global::<FontSearch>()
         .on_query_changed(on_window!(|state, text: SharedString| {
             state.font_query = text.to_string();
+        }));
+    app.global::<FontSearch>()
+        .on_filter_changed(on_window!(|state, filter: i32| {
+            state.font_filter_changed(filter);
+        }));
+    app.global::<FontSearch>()
+        .on_family_changed(on_window!(|state, family: SharedString| {
+            state.font_family_changed(family.as_str());
+        }));
+    app.global::<FontSearch>()
+        .on_favourite_toggled(on_window!(|state, family: SharedString| {
+            state.font_favourite_toggle(family.as_str());
         }));
     app.global::<Meters>().on_clip_cleared({
         let weak = app.as_weak();
@@ -2030,6 +2075,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
     app.on_captions_size_changed(on_window!(|state, index: i32| {
         state.handle(Msg::Captions(CaptionsMsg::SizeChanged(index)));
     }));
+    app.on_captions_layout_changed(on_window!(|state, index: i32| {
+        state.handle(Msg::Captions(CaptionsMsg::LayoutChanged(index)));
+    }));
     app.on_captions_begin(on_window!(|state| {
         state.handle(Msg::Captions(CaptionsMsg::Begin));
     }));
@@ -2374,10 +2422,24 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
             Ok(cpu) => log::info!("smoke: whisper runs on {cpu}"),
             Err(error) => {
                 log::error!("smoke: {error}");
+                // `leave` ends the process without running destructors. A
+                // diagnostic failure is not a GPU startup crash, so remove
+                // the safe-start mark explicitly instead of forcing the next
+                // real launch onto the software rasteriser.
+                if let Some(mark) = startup_mark.as_ref() {
+                    let _ = std::fs::remove_file(mark.path());
+                }
                 leave(1);
             }
         }
         log::info!("smoke: ok");
+        // `leave` deliberately skips destructors, including Tripwire::drop.
+        // Without this, every successful `concat --smoke` makes the next
+        // normal launch look like a startup crash and permanently enables
+        // the very slow WARP/lavapipe fallback.
+        if let Some(mark) = startup_mark.as_ref() {
+            let _ = std::fs::remove_file(mark.path());
+        }
         leave(0);
     }
 
@@ -2398,10 +2460,31 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
         slint::TimerMode::Repeated,
         std::time::Duration::from_secs(5),
         move || {
-            let pool = concat_host::scheduler().pool();
-            let closed = pool.close_idle(std::time::Duration::from_secs(10));
+            let scheduler = concat_host::scheduler();
+            let pool = scheduler.pool();
+            let pressure = concat_media::performance::refresh_memory_pressure()
+                .map_or(concat_media::performance::MemoryPressure::Normal, |(_, level)| level);
+            let closed = pool.close_idle(pressure.reader_idle());
             if closed > 0 {
                 log::debug!("memory: closed {closed} idle decoder(s)");
+            }
+            if pressure != concat_media::performance::MemoryPressure::Normal {
+                let keep = pressure.cache_bytes(IDLE_FRAMES);
+                pool.trim(keep);
+                let cancelled = if pressure
+                    == concat_media::performance::MemoryPressure::Critical
+                {
+                    scheduler.cancel_ahead()
+                } else {
+                    0
+                };
+                Shell::with(|shell, _| shell.studio.borrow().host.monitor.shrink());
+                concat_host::memory::release_freed();
+                log::warn!(
+                    "memory: pressure {pressure:?}, kept {keep} cache bytes, cancelled {cancelled} prefetch job(s)"
+                );
+                quiet.set((pool.asked(), true));
+                return;
             }
             let asked = pool.asked();
             let (seen, trimmed) = quiet.get();

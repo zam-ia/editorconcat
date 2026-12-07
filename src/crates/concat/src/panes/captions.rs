@@ -16,6 +16,9 @@
 //! The sheet also reads a SubRip file in as captions, with the same look,
 //! and writes the timeline's captions out as one.
 
+mod layout;
+
+use layout::{CaptionLayout, chars_per_line, layout_segment};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,6 +62,8 @@ pub enum CaptionsMsg {
     ModelChanged(i32),
     PlacementChanged(i32),
     SizeChanged(i32),
+    /// 0 one line, 1 two lines, 2 three lines, 3 approximate word-by-word.
+    LayoutChanged(i32),
     /// Run the pass the sheet describes.
     Begin,
     Cancel,
@@ -84,6 +89,9 @@ struct Subject {
     speed: f64,
     /// The look chosen when the run began.
     look: (f64, f64),
+    layout: CaptionLayout,
+    /// Conservative line budget for this frame shape and selected size.
+    chars_per_line: usize,
     /// The transcriber model, and the thirty-second windows whisper reads
     /// the sound in: what the run's timing is kept by.
     model: String,
@@ -119,6 +127,8 @@ pub struct CaptionsPane {
     pub placement: usize,
     /// 0 small, 1 medium, 2 large.
     pub size: usize,
+    /// 0 one line, 1 two lines (default), 2 three lines, 3 words.
+    pub layout_mode: usize,
     pub running: bool,
     /// How far the running transcription looks.
     pub pace: Pace,
@@ -174,6 +184,7 @@ impl CaptionsPane {
                 self.placement = (index.max(0) as usize).min(2);
             }
             CaptionsMsg::SizeChanged(index) => self.size = (index.max(0) as usize).min(2),
+            CaptionsMsg::LayoutChanged(index) => self.layout_mode = (index.max(0) as usize).min(3),
             CaptionsMsg::Begin => {
                 if self.from_voice {
                     self.run_sound(studio);
@@ -201,19 +212,28 @@ impl CaptionsPane {
                         };
                         let look = subject.look;
                         let base = studio.prefs.title_style.clone();
+                        // Split *within* Whisper's real segment boundaries.
+                        // Per-word timings are approximate until a verified
+                        // word-alignment backend is introduced.
                         let commands: Vec<Command> = segments
                             .into_iter()
-                            .filter_map(|segment| {
-                                let text = segment.text.trim().to_owned();
-                                (!text.is_empty()).then(|| {
-                                    caption_clip(
-                                        text,
-                                        subject.start + segment.start / subject.speed,
-                                        ((segment.end - segment.start) / subject.speed).max(0.2),
-                                        look,
-                                        base.as_ref(),
-                                    )
-                                })
+                            .flat_map(|segment| {
+                                layout_segment(
+                                    &segment.text,
+                                    segment.start,
+                                    segment.end,
+                                    subject.layout,
+                                    subject.chars_per_line,
+                                )
+                            })
+                            .map(|cue| {
+                                caption_clip(
+                                    cue.text,
+                                    subject.start + cue.start / subject.speed,
+                                    (cue.end - cue.start) / subject.speed,
+                                    look,
+                                    base.as_ref(),
+                                )
                             })
                             .collect();
                         let count = commands.len();
@@ -339,7 +359,11 @@ impl CaptionsPane {
             self.message = t("captions.noCaptionsToExport");
             return;
         };
-        let cues = srt::title_cues(studio.timeline(), Some(&lane.track_id));
+        let cues = if lane.explicit {
+            srt::subtitle_cues(studio.timeline())
+        } else {
+            srt::title_cues(studio.timeline(), Some(&lane.track_id))
+        };
         if let Err(error) = std::fs::write(path, srt::write(&cues)) {
             log::warn!("captions: could not write {}: {error}", path.display());
             self.message = tf("captions.couldNotWriteSubtitles", &[&error]);
@@ -414,6 +438,7 @@ impl CaptionsPane {
             model,
             placement: 0,
             size: 1,
+            layout_mode: 1,
             timings: std::mem::take(&mut self.timings),
             ..CaptionsPane::default()
         };
@@ -518,10 +543,14 @@ impl CaptionsPane {
             (Stage::Loading, load),
             (Stage::Working, windows * per_window),
         ]);
+        let look = self.look();
+        let video = studio.timeline().video;
         self.subject = Some(Subject {
             start: clip.start,
             speed: clip.speed,
-            look: self.look(),
+            look,
+            layout: CaptionLayout::from_index(self.layout_mode),
+            chars_per_line: chars_per_line(video.width, video.height, look.1),
             model,
             windows,
         });
@@ -564,6 +593,7 @@ impl CaptionsPane {
             model: self.model as i32,
             placement: self.placement as i32,
             size: self.size as i32,
+            layout_mode: self.layout_mode as i32,
             running: self.running,
             progress: self.pace.floor,
             ceiling: self.pace.ceiling,
@@ -604,6 +634,8 @@ struct ExportLane {
     track_id: String,
     /// Chosen as the lane with the most titles, not by a selected title.
     busiest: bool,
+    /// New caption clips identify themselves; false is the 0.2.x fallback.
+    explicit: bool,
 }
 
 /// The lane whose titles are written out as captions: the selected
@@ -612,6 +644,18 @@ struct ExportLane {
 /// else in the document tells them apart (see `srt::busiest_title_lane`).
 /// None when the timeline has no title.
 fn export_lane(studio: &Studio) -> Option<ExportLane> {
+    if let Some(clip) = studio
+        .timeline()
+        .clips
+        .iter()
+        .find(|clip| srt::is_subtitle(clip))
+    {
+        return Some(ExportLane {
+            track_id: clip.track_id.clone(),
+            busiest: false,
+            explicit: true,
+        });
+    }
     let selected = studio
         .sole_selection()
         .and_then(|id| studio.clip(&id))
@@ -621,10 +665,12 @@ fn export_lane(studio: &Studio) -> Option<ExportLane> {
         Some(track_id) => Some(ExportLane {
             track_id,
             busiest: false,
+            explicit: false,
         }),
         None => srt::busiest_title_lane(studio.timeline()).map(|track_id| ExportLane {
             track_id,
             busiest: true,
+            explicit: false,
         }),
     }
 }
@@ -764,9 +810,8 @@ fn caption_clip(
             ..TextStyle::default()
         },
     };
-    Command::AddTextClip {
+    Command::AddSubtitleClip {
         track_id: None,
-        above: true,
         start,
         style: Some(style),
         duration: Some(duration),
