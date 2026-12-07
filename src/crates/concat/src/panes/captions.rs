@@ -18,7 +18,7 @@
 
 mod layout;
 
-use layout::{CaptionLayout, layout_segment};
+use layout::{CaptionLayout, chars_per_line, layout_segment};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -90,6 +90,8 @@ struct Subject {
     /// The look chosen when the run began.
     look: (f64, f64),
     layout: CaptionLayout,
+    /// Conservative line budget for this frame shape and selected size.
+    chars_per_line: usize,
     /// The transcriber model, and the thirty-second windows whisper reads
     /// the sound in: what the run's timing is kept by.
     model: String,
@@ -221,6 +223,7 @@ impl CaptionsPane {
                                     segment.start,
                                     segment.end,
                                     subject.layout,
+                                    subject.chars_per_line,
                                 )
                             })
                             .map(|cue| {
@@ -540,11 +543,14 @@ impl CaptionsPane {
             (Stage::Loading, load),
             (Stage::Working, windows * per_window),
         ]);
+        let look = self.look();
+        let video = studio.timeline().video;
         self.subject = Some(Subject {
             start: clip.start,
             speed: clip.speed,
-            look: self.look(),
+            look,
             layout: CaptionLayout::from_index(self.layout_mode),
+            chars_per_line: chars_per_line(video.width, video.height, look.1),
             model,
             windows,
         });

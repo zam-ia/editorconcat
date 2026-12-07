@@ -1,20 +1,19 @@
 # Concat Ligero P4.4 — Windows release acceptance
 
-**Date:** 6 December 2026
+**Date:** 7 December 2026
 **Branch:** `feature/concat-p4-4-windows-release-acceptance`
 **Base:** `072d96e5fa66f4c472dd748f60029ca5c8950229`
 
 ## Release decision
 
-**REMOTE CANDIDATE PENDING — not installed.** The consolidated source tests
-that could run safely pass, but this laptop did not complete either the
-monolithic `concat` check or the Windows candidate build while retaining the
-required 1 GiB of free physical memory. Windows CI completed the bounded
-one-job compile and its general test run, but its isolated export regression
-test exposed a stale test setup: it created a visual lane before inserting AAC.
-That setup has been corrected to create an audio lane and is awaiting a new CI
-candidate run. No new executable exists yet, so Whisper, GUI/SRT and H.264
-release acceptance cannot honestly be marked as executed.
+**FIRST REMOTE CANDIDATE REJECTED — not installed.** Windows CI completed the
+bounded one-job compile, 1036 general tests and the isolated export regression
+test. The downloaded candidate launched and completed a real Spanish Whisper
+run, but visual inspection exposed a P4.3 defect: two explicit subtitle lines
+could be wrapped by the renderer into three lines on a 1080×1920 canvas. The
+layout now derives a conservative line budget from frame dimensions and the
+selected caption size. A focused regression test passes locally; a replacement
+CI candidate and the remaining GUI/export acceptance are pending.
 
 The installed executable was not changed.
 
@@ -87,16 +86,17 @@ It predates P4.4 and is **not** a release candidate.
 | Audio L/R routing persistence | PASS | routing undo/redo/round-trip test |
 | Audio lanes A2–A6 | PASS | overlapping audio lane test |
 | SRT parsing/export round-trip | PASS | complete `srt::tests` group |
-| P4.3 pure caption layout | PASS | 6 passed, 0 failed: 1/2/3 lines, Spanish punctuation, approximate word cues, minimum readable duration |
+| P4.3 pure caption layout | PASS | 8 passed, 0 failed: 1/2/3 lines, Spanish punctuation, approximate word cues, minimum readable duration and vertical two-line regression |
 | Full `cargo check -p concat -j1` | NOT COMPLETED | stopped below the 1 GiB gate; it is not approved |
-| `quick` Windows candidate | NOT BUILT | stopped at 0.01 GiB free RAM; old executable was not reused |
+| Local `quick` Windows candidate | NOT BUILT | stopped at 0.01 GiB free RAM; old executable was not reused |
 | Windows CI general suite | PASS | 1036 tests passed with one build job; the long export contract ran separately |
-| `every_edit_still_exports` | FIX PENDING CI | failed after 80.84 s because the test created a visual lane for AAC; the test now creates the required audio lane |
+| `every_edit_still_exports` | PASS | fixture creates an audio lane for AAC; run `47716206783`, Windows job `146292929801` |
+| First remote Windows candidate | REJECTED | build `5c22f2bd`; actual Whisper passed, but one two-line cue rendered as three lines vertically |
 
 The final authorized attempt started with 10.46 GiB free and was stopped at
 0.89 GiB free; `rustc` had reached 9.45 GiB working set / 11.77 GiB private.
-The branch now prepares the same one-job `quick` build as a non-release Windows
-CI artifact so the laptop is not forced below the safety threshold.
+The branch prepares the same one-job `quick` build as a non-release Windows CI
+artifact so the laptop is not forced below the safety threshold.
 
 The first CI run was blocked before compilation because Microsoft's former
 GitHub release URL for ONNX Runtime 1.28.0 returned HTTP 404. The Windows job
@@ -108,12 +108,29 @@ remote evidence follows the same bounded-concurrency requirement as the local
 release gate.
 
 The next Windows run reached the isolated export contract after the general
-suite passed. It failed at `AddClip { media_id: "m5", track_id: "t17" }` with
-`That clip type is not compatible with the destination track.` The P4 timeline
-correctly rejects audio on a visual lane; only the older export fixture was
-wrong. The fixture now calls `AddTrack { bottom: true }`, preserving explicit
-V/A track safety. Locally, the focused A2–A6 test then executed one test and
-passed, followed by the complete `concat-project` run: 164 passed, 0 failed.
+suite passed. Its first attempt failed because the old fixture inserted AAC on
+a visual lane. After changing only that fixture to call
+`AddTrack { bottom: true }`, run `47716206783` completed successfully and
+uploaded `concat-p4-4-windows-candidate`. The downloaded ZIP SHA-256 is
+`9EC71345C16E7D673A2388A64D24D8DFC8E4B5E42E7332B950BF7045986EE801`;
+the contained `concat.exe` SHA-256 is
+`B977A0760D0EE78C746048425D820DF4917180DD6DDA8C54917F83EF81F4C2AE`.
+
+That executable launched as version 0.2.8 with the expected FFmpeg, ONNX and
+Sherpa libraries. A new 1080×1920/30 fps project imported an authorized Spanish
+test video, exposed V1–V3 and A1, and completed the local Base Multilingual
+Whisper workflow with six editable subtitle clips. The generated project data
+contained at most one explicit newline per cue in two-line mode. Visual
+inspection nevertheless showed the final cue as three rendered lines because
+the renderer wrapped a long explicit line. This candidate was rejected and the
+installed application was left untouched.
+
+The correction estimates the usable characters per line from frame width,
+frame height and selected caption size before segment layout. The exact failing
+phrase now has a regression test proving it becomes two cues, with no cue above
+two explicit lines and no generated line above the vertical budget. The focused
+layout target reports 8 passed and 0 failed. This is intentionally conservative
+and does not claim pixel-perfect metrics for every custom font.
 
 The cuentagotas tests and text-animation isolation tests live in the monolithic
 `concat` test target. They were written and Slint generation accepted the UI in
@@ -121,10 +138,11 @@ the earlier check, but the full target did not finish; they are not marked PASS.
 
 ## Acceptance not executed
 
-The following require a newly built candidate and therefore remain pending:
+The following still require the corrected replacement candidate:
 
-- Real Spanish Whisper generation in 1, 2 and 3 line modes and approximate
-  word-by-word mode.
+- Real Spanish Whisper generation in 1 and 3 line modes and approximate
+  word-by-word mode. Two-line generation executed, but must be repeated after
+  the vertical wrapping fix.
 - Visual line-count checks at 1080×1920, 1440×2560 and 1920×1080 with several
   fonts and sizes.
 - Manual word edit, authored newline, duration edit, save/reopen and GUI
@@ -151,9 +169,9 @@ Verified installed SHA-256:
 A2D2E066876EAC38C16E994D447C85DE0716F3F489A565971C721CB51324776D
 ```
 
-Because there is no validated candidate, no additional executable backup was
-needed and no file was replaced. Existing backups remain untouched. The current
-installed executable is still the rollback version.
+Because the first candidate failed visual acceptance, no additional executable
+backup was needed and no file was replaced. Existing backups remain untouched.
+The current installed executable is still the rollback version.
 
 ## Requirement to resume safely
 

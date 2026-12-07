@@ -5,9 +5,8 @@
 //! segment therefore use approximate, character-weighted timing until a
 //! validated word-alignment backend is available.
 
-/// A conservative target for vertical videos. This is *not* a pixel-perfect
-/// font metric: the editor must still allow manual line breaks and inspection.
-const MAX_CHARS_PER_LINE: usize = 24;
+/// Fallback line length when no frame-specific estimate is available.
+const DEFAULT_CHARS_PER_LINE: usize = 24;
 /// A draft word cue shorter than this is not useful to read or drag on the
 /// timeline. This is deliberately conservative rather than pretending the
 /// segment-only Whisper result contains exact word boundaries.
@@ -52,7 +51,13 @@ pub struct TimedCaption {
 /// Split a single Whisper segment into cues, respecting the requested maximum
 /// number of explicit lines. Keeping each segment's original start/end avoids
 /// cross-segment drift. The timing within a segment remains approximate.
-pub fn layout_segment(text: &str, start: f64, end: f64, mode: CaptionLayout) -> Vec<TimedCaption> {
+pub fn layout_segment(
+    text: &str,
+    start: f64,
+    end: f64,
+    mode: CaptionLayout,
+    max_chars_per_line: usize,
+) -> Vec<TimedCaption> {
     if !start.is_finite() || !end.is_finite() || end <= start {
         return Vec::new();
     }
@@ -87,7 +92,7 @@ pub fn layout_segment(text: &str, start: f64, end: f64, mode: CaptionLayout) -> 
             } else {
                 line.chars().count() + 1 + word.chars().count()
             };
-            if !line.is_empty() && added > MAX_CHARS_PER_LINE {
+            if !line.is_empty() && added > max_chars_per_line.max(1) {
                 lines.push(std::mem::take(&mut line));
                 if lines.len() == mode.max_lines() {
                     chunks.push(lines.join("\n"));
@@ -147,6 +152,26 @@ pub fn layout_segment(text: &str, start: f64, end: f64, mode: CaptionLayout) -> 
         .collect()
 }
 
+/// A conservative character budget for the actual frame and caption size.
+///
+/// Text size is stored as a fraction of frame *height*, so the same 5% style
+/// is much wider relative to the canvas on a 9:16 project than on 16:9. The
+/// old fixed 24-character budget therefore produced two explicit lines that
+/// the renderer wrapped into three on vertical video. This estimate reserves
+/// 18% horizontal safe area and assumes a deliberately wide average glyph;
+/// it favours one extra cue over violating the selected maximum line count.
+pub fn chars_per_line(frame_width: u32, frame_height: u32, font_size: f64) -> usize {
+    if frame_width == 0 || frame_height == 0 || !font_size.is_finite() || font_size <= 0.0 {
+        return DEFAULT_CHARS_PER_LINE;
+    }
+    const USABLE_WIDTH: f64 = 0.82;
+    const WIDE_GLYPH_EM: f64 = 0.62;
+    let aspect_height_over_width = f64::from(frame_height) / f64::from(frame_width);
+    (USABLE_WIDTH / (font_size * aspect_height_over_width * WIDE_GLYPH_EM))
+        .floor()
+        .clamp(8.0, 42.0) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,7 +184,7 @@ mod tests {
             (CaptionLayout::TwoLines, 2),
             (CaptionLayout::ThreeLines, 3),
         ] {
-            let cues = layout_segment(phrase, 5.0, 13.0, mode);
+            let cues = layout_segment(phrase, 5.0, 13.0, mode, DEFAULT_CHARS_PER_LINE);
             assert!(!cues.is_empty());
             assert_eq!(cues.first().unwrap().start, 5.0);
             assert_eq!(cues.last().unwrap().end, 13.0);
@@ -186,6 +211,7 @@ mod tests {
             0.0,
             2.0,
             CaptionLayout::WordByWord,
+            DEFAULT_CHARS_PER_LINE,
         );
         let words: Vec<&str> = cues.iter().map(|cue| cue.text.as_str()).collect();
         assert_eq!(words, ["¡Hola,", "familia!", "Estamos", "aquí."]);
@@ -195,14 +221,20 @@ mod tests {
 
     #[test]
     fn no_invalid_or_empty_cues() {
-        assert!(layout_segment(" ", 0.0, 1.0, CaptionLayout::OneLine).is_empty());
-        assert!(layout_segment("hola", 1.0, 1.0, CaptionLayout::TwoLines).is_empty());
-        assert!(layout_segment("hola", f64::NAN, 2.0, CaptionLayout::WordByWord).is_empty());
+        assert!(layout_segment(" ", 0.0, 1.0, CaptionLayout::OneLine, 24).is_empty());
+        assert!(layout_segment("hola", 1.0, 1.0, CaptionLayout::TwoLines, 24).is_empty());
+        assert!(layout_segment("hola", f64::NAN, 2.0, CaptionLayout::WordByWord, 24).is_empty());
     }
 
     #[test]
     fn short_segments_do_not_generate_zero_length_words() {
-        let cues = layout_segment("muy buen día a todos", 0.0, 0.05, CaptionLayout::WordByWord);
+        let cues = layout_segment(
+            "muy buen día a todos",
+            0.0,
+            0.05,
+            CaptionLayout::WordByWord,
+            DEFAULT_CHARS_PER_LINE,
+        );
         assert!(cues.iter().all(|cue| cue.end > cue.start));
         assert!(cues.len() <= 3);
     }
@@ -214,6 +246,7 @@ mod tests {
             3.0,
             4.2,
             CaptionLayout::WordByWord,
+            DEFAULT_CHARS_PER_LINE,
         );
         assert_eq!(cues.len(), 4);
         assert!(
@@ -228,5 +261,40 @@ mod tests {
     fn two_lines_is_the_stable_default_layout() {
         assert_eq!(CaptionLayout::default(), CaptionLayout::TwoLines);
         assert_eq!(CaptionLayout::from_index(1), CaptionLayout::TwoLines);
+    }
+
+    #[test]
+    fn vertical_caption_budget_accounts_for_frame_and_selected_size() {
+        assert_eq!(chars_per_line(1080, 1920, 0.05), 14);
+        assert_eq!(chars_per_line(1440, 2560, 0.05), 14);
+        assert_eq!(chars_per_line(1920, 1080, 0.05), 42);
+        assert!(chars_per_line(1080, 1920, 0.065) < chars_per_line(1080, 1920, 0.04));
+    }
+
+    #[test]
+    fn vertical_two_line_mode_splits_before_the_renderer_can_add_a_third_line() {
+        let budget = chars_per_line(1080, 1920, 0.05);
+        let cues = layout_segment(
+            "proyecto y exportaremos el vídeo.",
+            0.0,
+            2.0,
+            CaptionLayout::TwoLines,
+            budget,
+        );
+
+        assert_eq!(cues.len(), 2);
+        assert!(cues.iter().all(|cue| cue.text.lines().count() <= 2));
+        assert!(
+            cues.iter()
+                .flat_map(|cue| cue.text.lines())
+                .all(|line| line.chars().count() <= budget)
+        );
+        assert_eq!(
+            cues.iter()
+                .flat_map(|cue| cue.text.split_whitespace())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "proyecto y exportaremos el vídeo."
+        );
     }
 }
