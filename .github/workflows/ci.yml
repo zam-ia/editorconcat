@@ -356,6 +356,48 @@ jobs:
         timeout-minutes: 45
         working-directory: src
 
+      # Produce the branch acceptance artifact before the complete Windows
+      # test build. The latter is intentionally exhaustive and can take many
+      # hours on a cold hosted runner; it must continue, but it should not
+      # prevent manual GUI acceptance of the already compiled candidate.
+      - name: Test the P4.4 caption layout in isolation
+        if: ${{ runner.os == 'Windows' && (github.ref_name == 'feature/concat-p4-4-windows-release-acceptance' || github.head_ref == 'feature/concat-p4-4-windows-release-acceptance') }}
+        working-directory: src
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustc --edition 2024 --test crates/concat/src/panes/captions/layout.rs -o caption-layout-tests.exe
+          .\caption-layout-tests.exe
+      - name: Build the P4.4 Windows candidate
+        if: ${{ runner.os == 'Windows' && (github.ref_name == 'feature/concat-p4-4-windows-release-acceptance' || github.head_ref == 'feature/concat-p4-4-windows-release-acceptance') }}
+        timeout-minutes: 60
+        working-directory: src
+        shell: bash
+        run: cargo build --profile quick -p concat -j1
+      - name: Stage the P4.4 Windows candidate
+        if: ${{ runner.os == 'Windows' && (github.ref_name == 'feature/concat-p4-4-windows-release-acceptance' || github.head_ref == 'feature/concat-p4-4-windows-release-acceptance') }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $PWD "p4-4-windows-candidate"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item "src\target\quick\concat.exe" $stage
+          Copy-Item "$env:FFMPEG_DIR\bin\*.dll" $stage
+          Copy-Item "$env:ORT_LIB_LOCATION\*.dll" $stage
+          Copy-Item "sherpa-dlls\*.dll" $stage
+          Get-FileHash "$stage\concat.exe" -Algorithm SHA256 |
+            Select-Object Algorithm, Hash, Path |
+            Format-List |
+            Out-File "$stage\SHA256.txt" -Encoding ascii
+          & "$stage\concat.exe" --version
+      - name: Keep the P4.4 Windows candidate
+        if: ${{ runner.os == 'Windows' && (github.ref_name == 'feature/concat-p4-4-windows-release-acceptance' || github.head_ref == 'feature/concat-p4-4-windows-release-acceptance') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: concat-p4-4-windows-candidate
+          path: p4-4-windows-candidate
+          if-no-files-found: error
+
       # Windows: compile, then run, then the one scenario that has hung
       # here on its own. Each step has its own timeout, so a red run says
       # whether the compile was slow, a test failed, or a test hung, and a
@@ -397,40 +439,6 @@ jobs:
             -E 'test(=every_edit_still_exports)' 2>&1 | tee nextest-every-edit.log || status=$?
           mv target/nextest/ci/junit.xml target/nextest/ci/junit-every-edit.xml 2>/dev/null || true
           exit "$status"
-      # P4.4 release acceptance needs a runnable Windows candidate, but the
-      # Lenovo acceptance machine cannot compile the monolithic Slint crate
-      # without crossing its 1 GiB free-RAM safety gate. Build one job at a
-      # time on the existing Windows CI runner and retain the exact runtime
-      # DLLs used by the tests. This is an acceptance artifact, not a release.
-      - name: Build the P4.4 Windows candidate
-        if: ${{ runner.os == 'Windows' && (github.ref_name == 'feature/concat-p4-4-windows-release-acceptance' || github.head_ref == 'feature/concat-p4-4-windows-release-acceptance') }}
-        timeout-minutes: 60
-        working-directory: src
-        shell: bash
-        run: cargo build --profile quick -p concat -j1
-      - name: Stage the P4.4 Windows candidate
-        if: ${{ runner.os == 'Windows' && (github.ref_name == 'feature/concat-p4-4-windows-release-acceptance' || github.head_ref == 'feature/concat-p4-4-windows-release-acceptance') }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $stage = Join-Path $PWD "p4-4-windows-candidate"
-          New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item "src\target\quick\concat.exe" $stage
-          Copy-Item "$env:FFMPEG_DIR\bin\*.dll" $stage
-          Copy-Item "$env:ORT_LIB_LOCATION\*.dll" $stage
-          Copy-Item "sherpa-dlls\*.dll" $stage
-          Get-FileHash "$stage\concat.exe" -Algorithm SHA256 |
-            Select-Object Algorithm, Hash, Path |
-            Format-List |
-            Out-File "$stage\SHA256.txt" -Encoding ascii
-          & "$stage\concat.exe" --version
-      - name: Keep the P4.4 Windows candidate
-        if: ${{ runner.os == 'Windows' && (github.ref_name == 'feature/concat-p4-4-windows-release-acceptance' || github.head_ref == 'feature/concat-p4-4-windows-release-acceptance') }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: concat-p4-4-windows-candidate
-          path: p4-4-windows-candidate
-          if-no-files-found: error
       - name: Keep the test report (failure only)
         if: failure() && runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
